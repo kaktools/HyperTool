@@ -439,7 +439,6 @@ internal static class GuestConfigService
         config.Usb.UseHyperVSocket = true;
         // Enforced safety defaults for update installations.
         config.Usb.EnableRefreshRequestMerging = false;
-        config.Usb.BackgroundCommunicationEnabled = false;
         config.Usb.HostAddress = (config.Usb.HostAddress ?? string.Empty).Trim();
         config.Usb.HostName = (config.Usb.HostName ?? string.Empty).Trim();
         config.Usb.HyperVSocketServiceId = string.IsNullOrWhiteSpace(config.Usb.HyperVSocketServiceId)

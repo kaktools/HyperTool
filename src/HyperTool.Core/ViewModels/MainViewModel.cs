@@ -14,6 +14,7 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 
 namespace HyperTool.ViewModels;
@@ -136,7 +137,16 @@ public partial class MainViewModel : ViewModelBase
     private string _importVmRequestedName = string.Empty;
 
     [ObservableProperty]
+    private string _cloneRequestedName = string.Empty;
+
+    [ObservableProperty]
     private string _defaultVmImportDestinationPath = string.Empty;
+
+    [ObservableProperty]
+    private string _cloneDestinationPath = string.Empty;
+
+    [ObservableProperty]
+    private string _restoreReportMatrixText = "Restore-Teilfehler-Matrix: Noch kein Restore-Report verfügbar.";
 
     [ObservableProperty]
     private VmImportModeOption? _selectedVmImportModeOption;
@@ -382,6 +392,8 @@ public partial class MainViewModel : ViewModelBase
 
     public IAsyncRelayCommand ExportSelectedVmCommand { get; }
 
+    public IAsyncRelayCommand CloneSelectedVmCommand { get; }
+
     public IAsyncRelayCommand ImportVmCommand { get; }
 
     public IAsyncRelayCommand LoadSwitchesCommand { get; }
@@ -463,6 +475,7 @@ public partial class MainViewModel : ViewModelBase
     private readonly IUpdateService _updateService;
     private readonly IUsbIpService _usbIpService;
     private readonly IUiInteropService _uiInteropService;
+    private readonly VmTransferOperationReportService _vmTransferOperationReportService = new();
     private readonly string _configPath;
 
     private readonly CancellationTokenSource _lifetimeCancellation = new();
@@ -527,6 +540,8 @@ public partial class MainViewModel : ViewModelBase
     private DateTimeOffset _cachedGuestVmResolutionAtUtc = DateTimeOffset.MinValue;
     private GuestVmNetworkCommandVmResolution? _cachedGuestVmResolution;
     private readonly object _startupReadCacheSync = new();
+    private StartupReadCacheSnapshot? _startupReadCacheSnapshot;
+    private string _startupReadCacheVmFingerprint = string.Empty;
     private readonly Dictionary<string, (DateTimeOffset CachedAtUtc, IReadOnlyList<HyperVVmNetworkAdapterInfo> Adapters)> _vmNetworkAdaptersRuntimeCacheByVmName = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _vmNetworkLiveRefreshSync = new();
     private readonly HashSet<string> _vmNetworkLiveRefreshPendingByVmName = new(StringComparer.OrdinalIgnoreCase);
@@ -643,6 +658,7 @@ public partial class MainViewModel : ViewModelBase
         _monitorHistorySize = configResult.Config.Monitoring.GraphHistorySize;
         HostSharedFoldersEnabled = configResult.Config.SharedFolders.Enabled;
         DefaultVmImportDestinationPath = configResult.Config.DefaultVmImportDestinationPath?.Trim() ?? string.Empty;
+        CloneDestinationPath = DefaultVmImportDestinationPath;
         _usbAutoShareDeviceKeys.Clear();
         foreach (var key in configResult.Config.Usb.AutoShareDeviceKeys)
         {
@@ -733,6 +749,7 @@ public partial class MainViewModel : ViewModelBase
         OpenConsoleCommand = new AsyncRelayCommand(OpenConsoleAsync, CanExecuteStopVmAction);
         ReopenConsoleWithSessionEditCommand = new AsyncRelayCommand(ReopenConsoleWithSessionEditAsync, CanExecuteVmAction);
         ExportSelectedVmCommand = new AsyncRelayCommand(ExportSelectedVmAsync, () => !IsBusy && SelectedVmForConfig is not null);
+        CloneSelectedVmCommand = new AsyncRelayCommand(CloneSelectedVmAsync, () => !IsBusy && SelectedVmForConfig is not null);
         ImportVmCommand = new AsyncRelayCommand(ImportVmAsync, () => !IsBusy);
 
         LoadSwitchesCommand = new AsyncRelayCommand(() => RefreshSwitchesAsync(), () => !IsBusy);
@@ -782,6 +799,7 @@ public partial class MainViewModel : ViewModelBase
 
         SelectedVmForConfig = SelectedVm;
         SelectedDefaultVmForConfig = SelectedVm;
+        CloneRequestedName = BuildDefaultCloneName(SelectedVmForConfig?.Name);
 
         IsLogExpanded = false;
         Notifications.CollectionChanged += OnNotificationsChanged;
@@ -818,6 +836,7 @@ public partial class MainViewModel : ViewModelBase
         OpenConsoleCommand.NotifyCanExecuteChanged();
         ReopenConsoleWithSessionEditCommand.NotifyCanExecuteChanged();
         ExportSelectedVmCommand.NotifyCanExecuteChanged();
+        CloneSelectedVmCommand.NotifyCanExecuteChanged();
         ImportVmCommand.NotifyCanExecuteChanged();
         LoadSwitchesCommand.NotifyCanExecuteChanged();
         RefreshSwitchesCommand.NotifyCanExecuteChanged();
@@ -932,6 +951,24 @@ public partial class MainViewModel : ViewModelBase
         }
 
         MarkConfigDirty();
+    }
+
+    partial void OnCloneDestinationPathChanged(string value)
+    {
+        var normalized = value?.Trim() ?? string.Empty;
+        if (!string.Equals(value, normalized, StringComparison.Ordinal))
+        {
+            CloneDestinationPath = normalized;
+        }
+    }
+
+    partial void OnCloneRequestedNameChanged(string value)
+    {
+        var normalized = value?.Trim() ?? string.Empty;
+        if (!string.Equals(value, normalized, StringComparison.Ordinal))
+        {
+            CloneRequestedName = normalized;
+        }
     }
 
     partial void OnUiThemeChanged(string value)
@@ -1303,8 +1340,10 @@ public partial class MainViewModel : ViewModelBase
     {
         RemoveVmCommand.NotifyCanExecuteChanged();
         ExportSelectedVmCommand.NotifyCanExecuteChanged();
+        CloneSelectedVmCommand.NotifyCanExecuteChanged();
         RenameVmAdapterCommand.NotifyCanExecuteChanged();
         UpdateVmAdapterRenameValidationState();
+        CloneRequestedName = BuildDefaultCloneName(value?.Name);
 
         _configChangeSuppressionDepth++;
         try
@@ -1435,6 +1474,7 @@ public partial class MainViewModel : ViewModelBase
 
         _ = RefreshStartupDataInBackgroundAsync();
         _ = RefreshUsbRuntimeAvailabilityAsync();
+        _ = RefreshRestoreTransferMatrixFromLatestReportAsync();
 
         if (UpdateCheckOnStartup)
         {
@@ -1692,6 +1732,31 @@ public partial class MainViewModel : ViewModelBase
 
         var orderedVms = vms.OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase).ToList();
 
+        if (IsRuntimeVmSnapshotUnchanged(orderedVms))
+        {
+            if (SelectedVm is not null)
+            {
+                var selectedVmRuntime = orderedVms.FirstOrDefault(item =>
+                    string.Equals(item.Name, SelectedVm.Name, StringComparison.OrdinalIgnoreCase));
+                if (selectedVmRuntime is not null)
+                {
+                    SelectedVmState = selectedVmRuntime.State;
+                    SelectedVmCurrentSwitch = NormalizeSwitchDisplayName(selectedVmRuntime.CurrentSwitchName);
+                }
+            }
+
+            ReconcileVmMonitoringRuntimeStates();
+            NotifyTrayStateChanged();
+
+            if (showSuccessNotification)
+            {
+                AddNotification($"{orderedVms.Count} Hyper-V VM(s) automatisch geladen.", "Info");
+            }
+
+            LogHostDebug("host.vms.snapshot.unchanged VmCount={VmCount}", orderedVms.Count);
+            return;
+        }
+
         AvailableVms.Clear();
         foreach (var vmInfo in orderedVms)
         {
@@ -1736,8 +1801,39 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
+    private bool IsRuntimeVmSnapshotUnchanged(IReadOnlyList<HyperVVmInfo> orderedVms)
+    {
+        if (orderedVms.Count != AvailableVms.Count)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < orderedVms.Count; index++)
+        {
+            var incoming = orderedVms[index];
+            var existing = AvailableVms[index];
+
+            if (!string.Equals(existing.Name, incoming.Name, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(existing.VmId, incoming.VmId, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(existing.RuntimeState, incoming.State, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(existing.RuntimeSwitchName, NormalizeSwitchDisplayName(incoming.CurrentSwitchName), StringComparison.OrdinalIgnoreCase)
+                || existing.HasMountedIso != incoming.HasMountedIso
+                || !string.Equals(existing.MountedIsoPath ?? string.Empty, incoming.MountedIsoPath ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private async Task LoadVmsFromHyperVWithRetryAsync(bool showSuccessNotification = true, bool useBusyIndicator = true, bool persistStartupCache = true)
     {
+        using var telemetryScope = OrchestrationTelemetry.Begin(
+            operation: "host.vm.list.refresh",
+            source: "MainViewModel.LoadVmsFromHyperVWithRetryAsync",
+            fingerprint: $"busy:{useBusyIndicator}|persist:{persistStartupCache}|notify:{showSuccessNotification}");
+
         var retryDelays = new[] { 300, 700, 1500 };
         Exception? lastException = null;
         var hadVmSnapshotBeforeRefresh = AvailableVms.Count > 0;
@@ -1775,6 +1871,7 @@ public partial class MainViewModel : ViewModelBase
                 if (AvailableVms.Count > 0)
                 {
                     LogHostDebug("host.vms.retry.success Attempt={Attempt}; VmCount={VmCount}", attempt + 1, AvailableVms.Count);
+                    telemetryScope.MarkSuccess($"attempt:{attempt + 1}|vm-count:{AvailableVms.Count}");
                     return;
                 }
             }
@@ -1802,6 +1899,7 @@ public partial class MainViewModel : ViewModelBase
             AddNotification(message, "Warning");
             StatusText = "Hyper-V nicht verfügbar";
             LogHostDebug("host.vms.retry.fail.exception FinalMessage={FinalMessage}", message);
+            telemetryScope.MarkFailure("hyperv-unavailable", lastException);
             return;
         }
 
@@ -1809,14 +1907,13 @@ public partial class MainViewModel : ViewModelBase
         {
             StatusText = "Bereit";
             LogHostDebug("host.vms.retry.end.kept-existing VmCount={VmCount}", AvailableVms.Count);
+            telemetryScope.MarkSuccess($"kept-existing|vm-count:{AvailableVms.Count}");
             return;
         }
 
-        if (TryReadStartupReadCache(out var startupCache)
-            && DateTimeOffset.UtcNow - startupCache.CapturedAtUtc <= StartupReadCacheMaxAge
-            && startupCache.Vms.Count > 0)
+        if (TryGetFreshStartupVmCacheSnapshot(out var cachedVms))
         {
-            ApplyRuntimeVmSnapshot(startupCache.Vms, showSuccessNotification: false);
+            ApplyRuntimeVmSnapshot(cachedVms, showSuccessNotification: false);
             _consecutiveEmptyVmRefreshCount = 0;
             _lastVmRefreshReturnedEmpty = false;
             _lastVmRefreshEmptyWasConfirmed = false;
@@ -1827,12 +1924,14 @@ public partial class MainViewModel : ViewModelBase
             AddNotification(fallbackMessage, "Warning");
             StatusText = "Bereit";
             LogHostDebug("host.vms.retry.cache-fallback.applied VmCount={VmCount}", AvailableVms.Count);
+            telemetryScope.MarkSuccess($"cache-fallback|vm-count:{AvailableVms.Count}");
             return;
         }
 
         AddNotification("Keine Hyper-V VMs gefunden. Bitte Hyper-V aktivieren/installieren.", "Warning");
         StatusText = "Keine Hyper-V VMs gefunden";
         LogHostDebug("host.vms.retry.end.empty");
+        telemetryScope.MarkFailure("no-vms-found");
     }
 
     private async Task LoadVmsFromHyperVAsync(bool showSuccessNotification = true, bool useBusyIndicator = true, bool persistStartupCache = true)
@@ -1853,8 +1952,14 @@ public partial class MainViewModel : ViewModelBase
                 LogHostDebug("host.vms.load.applied VmCount={VmCount}", AvailableVms.Count);
                 if (persistStartupCache)
                 {
-                    UpdateStartupReadCache(vms: vms);
-                    LogHostDebug("host.vms.load.cache.updated");
+                    if (TryPersistStartupVmCacheIfChanged(vms))
+                    {
+                        LogHostDebug("host.vms.load.cache.updated");
+                    }
+                    else
+                    {
+                        LogHostDebug("host.vms.load.cache.skip-unchanged");
+                    }
                 }
 
                 return;
@@ -1874,8 +1979,14 @@ public partial class MainViewModel : ViewModelBase
             ApplyRuntimeVmSnapshot(vms, showSuccessNotification);
             if (persistStartupCache)
             {
-                UpdateStartupReadCache(vms: vms);
-                LogHostDebug("host.vms.load.empty.confirmed.cache.updated");
+                if (TryPersistStartupVmCacheIfChanged(vms))
+                {
+                    LogHostDebug("host.vms.load.empty.confirmed.cache.updated");
+                }
+                else
+                {
+                    LogHostDebug("host.vms.load.empty.confirmed.cache.skip-unchanged");
+                }
             }
         }
 
@@ -1968,6 +2079,8 @@ public partial class MainViewModel : ViewModelBase
         }
 
         var vmName = SelectedVmForConfig.Name;
+        VmTransferOperationReport? report = null;
+        var exportPath = string.Empty;
 
         try
         {
@@ -1978,7 +2091,18 @@ public partial class MainViewModel : ViewModelBase
                 return;
             }
 
-            var exportPath = Path.Combine(selectedFolder, $"{vmName}-{DateTime.Now:yyyyMMdd-HHmmss}");
+            exportPath = Path.Combine(selectedFolder, $"{vmName}-{DateTime.Now:yyyyMMdd-HHmmss}");
+            report = new VmTransferOperationReport
+            {
+                OperationId = _vmTransferOperationReportService.CreateOperationId("export"),
+                OperationType = "export",
+                VmName = vmName,
+                RequestedVmName = vmName,
+                Mode = "export",
+                SourcePath = vmName,
+                DestinationPath = exportPath,
+                StartedAtUtc = DateTimeOffset.UtcNow
+            };
 
             var spaceCheck = await _hyperVService.CheckExportDiskSpaceAsync(vmName, exportPath, _lifetimeCancellation.Token);
             if (!spaceCheck.HasEnoughSpace)
@@ -1986,6 +2110,11 @@ public partial class MainViewModel : ViewModelBase
                 AddNotification(
                     $"Zu wenig Speicherplatz auf {spaceCheck.TargetDrive}: benötigt {FormatByteSize(spaceCheck.RequiredBytes)}, verfügbar {FormatByteSize(spaceCheck.AvailableBytes)}.",
                     "Error");
+
+                report.Success = false;
+                report.VerificationPassed = false;
+                report.FailureMessage = "Export wegen fehlendem Speicherplatz abgebrochen.";
+                report.VerificationSummary = "Speicherplatzprüfung fehlgeschlagen.";
                 return;
             }
 
@@ -2019,11 +2148,219 @@ public partial class MainViewModel : ViewModelBase
                 await _hyperVService.ExportVmAsync(vmName, exportPath, progress, token);
                 AddNotification($"VM '{vmName}' exportiert nach: {exportPath}", "Success");
             });
+
+            report.Success = true;
+            report.VerificationPassed = VmTransferOperationReportService.ContainsVmConfigArtifacts(exportPath);
+            report.VerificationSummary = report.VerificationPassed
+                ? "Export enthält Hyper-V-Konfigurationsartefakte (.vmcx/.xml)."
+                : "Export abgeschlossen, aber keine Hyper-V-Konfigurationsartefakte gefunden.";
+
+            if (!report.VerificationPassed)
+            {
+                report.Warnings.Add("Keine Hyper-V-Konfigurationsartefakte im Export gefunden.");
+                AddNotification("Export abgeschlossen, aber ohne erkennbare VM-Konfigurationsartefakte. Bitte Sicherung prüfen.", "Warning");
+            }
         }
         catch (Exception ex)
         {
             Log.Error(ex, "VM export failed for {VmName}.", vmName);
             AddNotification($"VM-Export fehlgeschlagen: {ex.Message}", "Error");
+
+            report ??= new VmTransferOperationReport
+            {
+                OperationId = _vmTransferOperationReportService.CreateOperationId("export"),
+                OperationType = "export",
+                VmName = vmName,
+                RequestedVmName = vmName,
+                Mode = "export",
+                SourcePath = vmName,
+                DestinationPath = exportPath,
+                StartedAtUtc = DateTimeOffset.UtcNow
+            };
+
+            report.Success = false;
+            report.VerificationPassed = false;
+            report.FailureMessage = ex.Message;
+            report.VerificationSummary = "Export ist mit Fehler abgebrochen.";
+        }
+        finally
+        {
+            if (report is not null)
+            {
+                report.CompletedAtUtc = DateTimeOffset.UtcNow;
+                await PersistVmTransferReportAsync(report);
+            }
+        }
+    }
+
+    private async Task CloneSelectedVmAsync()
+    {
+        if (SelectedVmForConfig is null)
+        {
+            return;
+        }
+
+        var sourceVmName = SelectedVmForConfig.Name;
+        var requestedCloneName = string.IsNullOrWhiteSpace(CloneRequestedName)
+            ? BuildDefaultCloneName(sourceVmName)
+            : CloneRequestedName.Trim();
+        var destinationPath = (CloneDestinationPath ?? string.Empty).Trim();
+
+        CloneRequestedName = requestedCloneName;
+
+        if (string.IsNullOrWhiteSpace(destinationPath))
+        {
+            destinationPath = PickFolderPath("Zielordner für den VM-Clone auswählen")?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(destinationPath))
+            {
+                CloneDestinationPath = destinationPath;
+                AddNotification("Clone-Zielordner für künftige Klonvorgänge gesetzt.", "Info");
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(destinationPath))
+        {
+            AddNotification("VM-Clone abgebrochen (kein Zielordner ausgewählt).", "Info");
+            return;
+        }
+
+        var stagingFolderName = BuildCloneStagingFolderName(sourceVmName);
+        var stagingExportPath = Path.Combine(Path.GetTempPath(), "HyperTool", "vm-clone-staging", stagingFolderName);
+        ImportVmResult? cloneImportResult = null;
+        var stagingCleanupSucceeded = true;
+
+        var report = new VmTransferOperationReport
+        {
+            OperationId = _vmTransferOperationReportService.CreateOperationId("clone"),
+            OperationType = "clone",
+            VmName = sourceVmName,
+            RequestedVmName = requestedCloneName,
+            Mode = "copy",
+            SourcePath = sourceVmName,
+            DestinationPath = destinationPath,
+            StartedAtUtc = DateTimeOffset.UtcNow
+        };
+
+        try
+        {
+            AddNotification($"VM-Clone gestartet · Quelle: '{sourceVmName}' · Zielname: '{requestedCloneName}'", "Info");
+            Directory.CreateDirectory(stagingExportPath);
+
+            await ExecuteBusyActionAsync("VM wird geklont...", async token =>
+            {
+                BusyProgressPercent = -1;
+                BusyText = $"VM '{sourceVmName}' wird für Clone exportiert...";
+                await _hyperVService.ExportVmAsync(sourceVmName, stagingExportPath, progress: null, token);
+
+                BusyText = $"Clone '{requestedCloneName}' wird importiert...";
+                cloneImportResult = await _hyperVService.ImportVmAsync(
+                    stagingExportPath,
+                    destinationPath,
+                    requestedCloneName,
+                    requestedCloneName,
+                    "copy",
+                    progress: null,
+                    token);
+            });
+
+            await LoadVmsFromHyperVAsync();
+            await RefreshVmStatusAsync();
+
+            if (cloneImportResult is not null)
+            {
+                report.VmName = cloneImportResult.VmName;
+                report.RenamedDueToConflict = cloneImportResult.RenamedDueToConflict;
+                report.SwitchFallbackMode = cloneImportResult.SwitchFallbackMode;
+                report.SwitchFallbackAdjustedAdapters = cloneImportResult.SwitchFallbackAdjustedAdapters;
+
+                var cloneVisibleInVmList = AvailableVms.Any(vm =>
+                    string.Equals(vm.Name, cloneImportResult.VmName, StringComparison.OrdinalIgnoreCase));
+                var cloneDestinationExists = string.IsNullOrWhiteSpace(cloneImportResult.DestinationFolderPath)
+                    ? Directory.Exists(destinationPath)
+                    : Directory.Exists(cloneImportResult.DestinationFolderPath);
+                var nameConflictResolved = !cloneImportResult.RenamedDueToConflict
+                                           || !string.Equals(cloneImportResult.OriginalName, cloneImportResult.VmName, StringComparison.OrdinalIgnoreCase);
+                var switchFallbackResolved = !string.Equals(cloneImportResult.SwitchFallbackMode, "unresolved", StringComparison.OrdinalIgnoreCase);
+
+                report.Success = true;
+                report.VerificationPassed = cloneVisibleInVmList && cloneDestinationExists;
+                report.VerificationSummary = report.VerificationPassed
+                    ? "Clone erfolgreich importiert und in der VM-Liste bestätigt."
+                    : "Clone importiert, aber Verifikation unvollständig (VM-Liste/Zielpfad prüfen).";
+                report.MatrixImportCompleted = true;
+                report.MatrixVmVisibleInHostList = cloneVisibleInVmList;
+                report.MatrixDestinationValidated = cloneDestinationExists;
+                report.MatrixNameConflictResolved = nameConflictResolved;
+                report.MatrixSwitchFallbackResolved = switchFallbackResolved;
+
+                foreach (var warning in VmTransferReportFormatter.BuildCloneFailureWarnings(
+                             cloneVisibleInVmList,
+                             cloneDestinationExists,
+                             nameConflictResolved,
+                             stagingCleanupSucceeded))
+                {
+                    report.Warnings.Add(warning);
+                }
+
+                if (!cloneVisibleInVmList)
+                {
+                    AddNotification("Clone wurde erstellt, ist aber noch nicht in der VM-Liste sichtbar. Bitte Refresh prüfen.", "Warning");
+                }
+
+                if (!cloneDestinationExists)
+                {
+                    AddNotification("Clone abgeschlossen, aber der Zielpfad konnte nicht verifiziert werden.", "Warning");
+                }
+
+                if (!nameConflictResolved)
+                {
+                    AddNotification("Clone abgeschlossen, aber ein Namenskonflikt wurde nicht eindeutig aufgelöst. Bitte VM-Name prüfen.", "Warning");
+                }
+
+                AddNotification($"VM-Clone abgeschlossen: '{sourceVmName}' -> '{cloneImportResult.VmName}'.", "Success");
+            }
+            else
+            {
+                report.Success = false;
+                report.VerificationPassed = false;
+                report.FailureMessage = "Clone-Import lieferte kein Ergebnisobjekt zurück.";
+                report.VerificationSummary = "Clone wurde ohne verwertbares Importergebnis beendet.";
+                report.MatrixImportCompleted = false;
+                AddNotification("VM-Clone beendet ohne Importergebnis. Bitte Logs prüfen.", "Warning");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "VM clone failed. SourceVmName={SourceVmName}; RequestedCloneName={RequestedCloneName}", sourceVmName, requestedCloneName);
+            AddNotification($"VM-Clone fehlgeschlagen: {ex.Message}", "Error");
+
+            report.Success = false;
+            report.VerificationPassed = false;
+            report.FailureMessage = ex.Message;
+            report.VerificationSummary = "Clone ist mit Fehler abgebrochen.";
+            report.MatrixImportCompleted = false;
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(stagingExportPath))
+                {
+                    Directory.Delete(stagingExportPath, recursive: true);
+                }
+            }
+            catch (Exception cleanupEx)
+            {
+                stagingCleanupSucceeded = false;
+                report.Warnings.Add("Clone-Staging konnte nach Abschluss nicht vollständig bereinigt werden.");
+                report.Warnings.Add("Cleanup-Details: " + cleanupEx.Message);
+                AddNotification("Clone abgeschlossen, aber der temporäre Staging-Ordner konnte nicht vollständig bereinigt werden.", "Warning");
+            }
+
+            report.MatrixStagingCleanupSucceeded = stagingCleanupSucceeded;
+
+            report.CompletedAtUtc = DateTimeOffset.UtcNow;
+            await PersistVmTransferReportAsync(report);
         }
     }
 
@@ -2086,61 +2423,212 @@ public partial class MainViewModel : ViewModelBase
 
         var requestedVmName = string.IsNullOrWhiteSpace(ImportVmRequestedName) ? null : ImportVmRequestedName.Trim();
         var requestedFolderName = requestedVmName;
+        ImportVmResult? importResult = null;
+
+        var report = new VmTransferOperationReport
+        {
+            OperationId = _vmTransferOperationReportService.CreateOperationId("import"),
+            OperationType = "import",
+            VmName = requestedVmName ?? string.Empty,
+            RequestedVmName = requestedVmName ?? string.Empty,
+            Mode = importMode,
+            SourcePath = importPath,
+            DestinationPath = destinationPath,
+            StartedAtUtc = DateTimeOffset.UtcNow
+        };
 
         AddNotification($"VM-Import gestartet · Modus: {SelectedVmImportModeOption?.Label ?? importMode}", "Info");
 
-        await ExecuteBusyActionAsync("VM wird importiert...", async token =>
+        try
         {
-            BusyProgressPercent = -1;
-            BusyText = "VM wird importiert... (Fortschritt wird von Hyper-V ermittelt)";
-
-            var importResult = await _hyperVService.ImportVmAsync(
-                importPath,
-                destinationPath,
-                requestedVmName,
-                requestedFolderName,
-                importMode,
-                progress,
-                token);
-
-            var modeLabel = SelectedVmImportModeOption?.Label ?? importResult.ImportMode;
-            var destinationInfo = string.IsNullOrWhiteSpace(importResult.DestinationFolderPath)
-                ? (isCopyMode ? destinationPath : "aktueller Speicherort (keine Kopie)")
-                : importResult.DestinationFolderPath;
-
-            AddNotification($"VM '{importResult.VmName}' importiert ({modeLabel}) · Ziel: {destinationInfo}", "Success");
-
-            if (importResult.RenamedDueToConflict
-                && !string.Equals(importResult.OriginalName, importResult.VmName, StringComparison.OrdinalIgnoreCase))
+            await ExecuteBusyActionAsync("VM wird importiert...", async token =>
             {
-                AddNotification($"Namenskonflikt erkannt: '{importResult.OriginalName}' wurde automatisch zu '{importResult.VmName}' umbenannt.", "Warning");
-            }
+                BusyProgressPercent = -1;
+                BusyText = "VM wird importiert... (Fortschritt wird von Hyper-V ermittelt)";
 
-            if (importResult.SwitchFallbackAdjustedAdapters > 0)
+                importResult = await _hyperVService.ImportVmAsync(
+                    importPath,
+                    destinationPath,
+                    requestedVmName,
+                    requestedFolderName,
+                    importMode,
+                    progress,
+                    token);
+
+                var modeLabel = SelectedVmImportModeOption?.Label ?? importResult.ImportMode;
+                var destinationInfo = string.IsNullOrWhiteSpace(importResult.DestinationFolderPath)
+                    ? (isCopyMode ? destinationPath : "aktueller Speicherort (keine Kopie)")
+                    : importResult.DestinationFolderPath;
+
+                AddNotification($"VM '{importResult.VmName}' importiert ({modeLabel}) · Ziel: {destinationInfo}", "Success");
+
+                if (importResult.RenamedDueToConflict
+                    && !string.Equals(importResult.OriginalName, importResult.VmName, StringComparison.OrdinalIgnoreCase))
+                {
+                    AddNotification($"Namenskonflikt erkannt: '{importResult.OriginalName}' wurde automatisch zu '{importResult.VmName}' umbenannt.", "Warning");
+                }
+
+                if (importResult.SwitchFallbackAdjustedAdapters > 0)
+                {
+                    if (string.Equals(importResult.SwitchFallbackMode, "default", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddNotification(
+                            $"Import-Netzwerk angepasst: {importResult.SwitchFallbackAdjustedAdapters} Adapter auf 'Default Switch' umgestellt.",
+                            "Info");
+                    }
+                    else if (string.Equals(importResult.SwitchFallbackMode, "disconnected", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddNotification(
+                            $"Import-Netzwerk angepasst: {importResult.SwitchFallbackAdjustedAdapters} Adapter ohne verfügbaren Switch getrennt belassen.",
+                            "Warning");
+                    }
+                    else if (string.Equals(importResult.SwitchFallbackMode, "unresolved", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddNotification(
+                            $"Import-Netzwerk nur teilweise angepasst ({importResult.SwitchFallbackAdjustedAdapters} Adapter). Bitte VM-Netzwerk manuell prüfen.",
+                            "Warning");
+                    }
+                }
+            });
+
+            await LoadVmsFromHyperVAsync();
+            await RefreshVmStatusAsync();
+
+            if (importResult is not null)
             {
-                if (string.Equals(importResult.SwitchFallbackMode, "default", StringComparison.OrdinalIgnoreCase))
+                report.VmName = importResult.VmName;
+                report.RenamedDueToConflict = importResult.RenamedDueToConflict;
+                report.SwitchFallbackMode = importResult.SwitchFallbackMode;
+                report.SwitchFallbackAdjustedAdapters = importResult.SwitchFallbackAdjustedAdapters;
+                report.DestinationPath = string.IsNullOrWhiteSpace(importResult.DestinationFolderPath)
+                    ? destinationPath
+                    : importResult.DestinationFolderPath;
+
+                var importedVmVisible = AvailableVms.Any(vm =>
+                    string.Equals(vm.Name, importResult.VmName, StringComparison.OrdinalIgnoreCase));
+                var destinationValidated = !isCopyMode
+                    || Directory.Exists(report.DestinationPath);
+                var nameConflictResolved = !importResult.RenamedDueToConflict
+                                           || !string.Equals(importResult.OriginalName, importResult.VmName, StringComparison.OrdinalIgnoreCase);
+                var switchFallbackResolved = !string.Equals(importResult.SwitchFallbackMode, "unresolved", StringComparison.OrdinalIgnoreCase);
+
+                report.Success = true;
+                report.VerificationPassed = importedVmVisible && destinationValidated;
+                report.VerificationSummary = report.VerificationPassed
+                    ? "Import erfolgreich und in Hostliste bestätigt."
+                    : "Import erfolgreich, aber Verifikation unvollständig (VM-Liste/Zielpfad prüfen).";
+                report.MatrixImportCompleted = true;
+                report.MatrixVmVisibleInHostList = importedVmVisible;
+                report.MatrixDestinationValidated = isCopyMode ? destinationValidated : null;
+                report.MatrixNameConflictResolved = nameConflictResolved;
+                report.MatrixSwitchFallbackResolved = switchFallbackResolved;
+
+                if (!importedVmVisible)
                 {
-                    AddNotification(
-                        $"Import-Netzwerk angepasst: {importResult.SwitchFallbackAdjustedAdapters} Adapter auf 'Default Switch' umgestellt.",
-                        "Info");
+                    report.Warnings.Add("Importierte VM ist nach dem Import noch nicht in der Host-VM-Liste sichtbar.");
+                    AddNotification("Import abgeschlossen, aber die VM ist noch nicht in der Host-Liste sichtbar. Bitte Refresh prüfen.", "Warning");
                 }
-                else if (string.Equals(importResult.SwitchFallbackMode, "disconnected", StringComparison.OrdinalIgnoreCase))
+
+                if (!destinationValidated)
                 {
-                    AddNotification(
-                        $"Import-Netzwerk angepasst: {importResult.SwitchFallbackAdjustedAdapters} Adapter ohne verfügbaren Switch getrennt belassen.",
-                        "Warning");
-                }
-                else if (string.Equals(importResult.SwitchFallbackMode, "unresolved", StringComparison.OrdinalIgnoreCase))
-                {
-                    AddNotification(
-                        $"Import-Netzwerk nur teilweise angepasst ({importResult.SwitchFallbackAdjustedAdapters} Adapter). Bitte VM-Netzwerk manuell prüfen.",
-                        "Warning");
+                    report.Warnings.Add("Import-Zielpfad konnte nach Abschluss nicht verifiziert werden.");
                 }
             }
-        });
+            else
+            {
+                report.Success = false;
+                report.VerificationPassed = false;
+                report.FailureMessage = "Import lieferte kein Ergebnisobjekt zurück.";
+                report.VerificationSummary = "Import wurde ohne verwertbares Ergebnis beendet.";
+                report.MatrixImportCompleted = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "VM import failed. ImportPath={ImportPath}; Mode={ImportMode}", importPath, importMode);
+            AddNotification($"VM-Import fehlgeschlagen: {ex.Message}", "Error");
+            report.Success = false;
+            report.VerificationPassed = false;
+            report.FailureMessage = ex.Message;
+            report.VerificationSummary = "Import ist mit Fehler abgebrochen.";
+            report.MatrixImportCompleted = false;
+        }
+        finally
+        {
+            report.CompletedAtUtc = DateTimeOffset.UtcNow;
+            await PersistVmTransferReportAsync(report);
 
-        await LoadVmsFromHyperVAsync();
-        await RefreshVmStatusAsync();
+            if (string.Equals(importMode, "restore", StringComparison.OrdinalIgnoreCase))
+            {
+                await RefreshRestoreTransferMatrixFromLatestReportAsync();
+            }
+        }
+    }
+
+    private async Task PersistVmTransferReportAsync(VmTransferOperationReport report)
+    {
+        var reportPath = await _vmTransferOperationReportService.PersistAsync(report, _lifetimeCancellation.Token);
+        if (!string.IsNullOrWhiteSpace(reportPath))
+        {
+            LogHostDebug(
+                "vm.transfer.report.persisted OperationType={OperationType}; OperationId={OperationId}; Success={Success}; VerificationPassed={VerificationPassed}; Path={Path}",
+                report.OperationType,
+                report.OperationId,
+                report.Success,
+                report.VerificationPassed,
+                reportPath);
+        }
+    }
+
+    private async Task RefreshRestoreTransferMatrixFromLatestReportAsync()
+    {
+        try
+        {
+            var report = await _vmTransferOperationReportService.TryLoadLatestReportAsync(
+                operationType: "import",
+                mode: "restore",
+                cancellationToken: _lifetimeCancellation.Token);
+
+            RestoreReportMatrixText = VmTransferReportFormatter.BuildRestorePartialFailureMatrix(report);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            RestoreReportMatrixText = "Restore-Teilfehler-Matrix: Report konnte nicht geladen werden.";
+            Log.Debug(ex, "Loading restore transfer matrix failed.");
+        }
+    }
+
+    private static string BuildDefaultCloneName(string? sourceVmName)
+    {
+        var baseName = string.IsNullOrWhiteSpace(sourceVmName)
+            ? "vm"
+            : sourceVmName.Trim();
+
+        return baseName + "-clone";
+    }
+
+    private static string BuildCloneStagingFolderName(string sourceVmName)
+    {
+        var sanitizedSource = (sourceVmName ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(sanitizedSource))
+        {
+            sanitizedSource = "vm";
+        }
+
+        foreach (var invalid in Path.GetInvalidFileNameChars())
+        {
+            sanitizedSource = sanitizedSource.Replace(invalid, '_');
+        }
+
+        if (sanitizedSource.Length > 40)
+        {
+            sanitizedSource = sanitizedSource[..40];
+        }
+
+        return $"{sanitizedSource}-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}";
     }
 
     private async Task RefreshSwitchesAsync(bool showSuccessNotification = true, bool useBusyIndicator = true, bool persistStartupCache = true)
@@ -2273,6 +2761,14 @@ public partial class MainViewModel : ViewModelBase
         bool runVmOffAutoDetachSweep = false,
         bool runInventoryCleanup = false)
     {
+        using var telemetryScope = OrchestrationTelemetry.Begin(
+            operation: "host.usb.refresh",
+            source: "MainViewModel.LoadUsbDevicesAsync",
+            fingerprint: $"notify:{showNotification}|autoshare:{applyAutoShare}|busy:{useBusyIndicator}|vmsweep:{runVmOffAutoDetachSweep}|cleanup:{runInventoryCleanup}");
+
+        var refreshFailed = false;
+        string? refreshFailureReason = null;
+
         LogHostDebug(
             "host.usb.load.begin ShowNotification={ShowNotification}; AutoShare={AutoShare}; BusyIndicator={BusyIndicator}; VmOffSweep={VmOffSweep}; InventoryCleanup={InventoryCleanup}",
             showNotification,
@@ -2295,6 +2791,7 @@ public partial class MainViewModel : ViewModelBase
 
             NotifyTrayStateChanged();
             LogHostDebug("host.usb.load.skip.disabled");
+            telemetryScope.MarkSuccess("skipped-disabled");
             return;
         }
 
@@ -2443,6 +2940,8 @@ public partial class MainViewModel : ViewModelBase
                 }
 
                 LogHostDebug("host.usb.load.failed Message={Message}", ex.Message);
+                refreshFailed = true;
+                refreshFailureReason = ex.Message;
 
                 return;
             }
@@ -2573,6 +3072,16 @@ public partial class MainViewModel : ViewModelBase
         {
             await loadAction(_lifetimeCancellation.Token);
         }
+
+        if (refreshFailed)
+        {
+            telemetryScope.MarkFailure(string.IsNullOrWhiteSpace(refreshFailureReason)
+                ? "usb-refresh-failed"
+                : $"usb-refresh-failed:{refreshFailureReason}");
+            return;
+        }
+
+        telemetryScope.MarkSuccess($"visible-count:{UsbDevices.Count}");
     }
 
     private async Task<int> TryUnshareRemovedHostDevicesAsync(
@@ -8046,26 +8555,32 @@ public partial class MainViewModel : ViewModelBase
 
         try
         {
-            var path = GetStartupReadCachePath();
-            if (!File.Exists(path))
-            {
-                return false;
-            }
-
-            string json;
             lock (_startupReadCacheSync)
             {
-                json = File.ReadAllText(path);
-            }
+                if (_startupReadCacheSnapshot is not null)
+                {
+                    snapshot = CloneStartupReadCacheSnapshot(_startupReadCacheSnapshot);
+                    return true;
+                }
 
-            var parsed = JsonSerializer.Deserialize<StartupReadCacheSnapshot>(json);
-            if (parsed is null || !string.Equals(parsed.SchemaVersion, StartupReadCacheSchemaVersion, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
+                var path = GetStartupReadCachePath();
+                if (!File.Exists(path))
+                {
+                    return false;
+                }
 
-            snapshot = parsed;
-            return true;
+                var json = File.ReadAllText(path);
+                var parsed = JsonSerializer.Deserialize<StartupReadCacheSnapshot>(json);
+                if (parsed is null || !string.Equals(parsed.SchemaVersion, StartupReadCacheSchemaVersion, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                _startupReadCacheSnapshot = CloneStartupReadCacheSnapshot(parsed);
+                _startupReadCacheVmFingerprint = BuildVmSnapshotFingerprint(_startupReadCacheSnapshot.Vms);
+                snapshot = CloneStartupReadCacheSnapshot(_startupReadCacheSnapshot);
+                return true;
+            }
         }
         catch (Exception ex)
         {
@@ -8179,12 +8694,73 @@ public partial class MainViewModel : ViewModelBase
             lock (_startupReadCacheSync)
             {
                 File.WriteAllText(path, json);
+                _startupReadCacheSnapshot = CloneStartupReadCacheSnapshot(snapshot);
+                _startupReadCacheVmFingerprint = BuildVmSnapshotFingerprint(_startupReadCacheSnapshot.Vms);
             }
         }
         catch (Exception ex)
         {
             Log.Debug(ex, "Failed to update startup cache.");
         }
+    }
+
+    private bool TryGetFreshStartupVmCacheSnapshot(out IReadOnlyList<HyperVVmInfo> vms)
+    {
+        vms = [];
+
+        if (!TryReadStartupReadCache(out var startupCache))
+        {
+            return false;
+        }
+
+        if (DateTimeOffset.UtcNow - startupCache.CapturedAtUtc > StartupReadCacheMaxAge)
+        {
+            return false;
+        }
+
+        if (startupCache.Vms.Count == 0)
+        {
+            return false;
+        }
+
+        vms = startupCache.Vms
+            .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(CloneHyperVVmInfo)
+            .ToList();
+        return true;
+    }
+
+    private bool TryPersistStartupVmCacheIfChanged(IReadOnlyList<HyperVVmInfo> vms)
+    {
+        var currentFingerprint = BuildVmSnapshotFingerprint(vms);
+        if (string.Equals(currentFingerprint, _startupReadCacheVmFingerprint, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        UpdateStartupReadCache(vms: vms);
+        return true;
+    }
+
+    private static string BuildVmSnapshotFingerprint(IReadOnlyList<HyperVVmInfo> vms)
+    {
+        if (vms.Count == 0)
+        {
+            return "empty";
+        }
+
+        var builder = new StringBuilder(vms.Count * 64);
+        foreach (var vm in vms.OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            builder.Append((vm.Name ?? string.Empty).Trim()).Append('|')
+                .Append((vm.VmId ?? string.Empty).Trim()).Append('|')
+                .Append((vm.State ?? string.Empty).Trim()).Append('|')
+                .Append((vm.CurrentSwitchName ?? string.Empty).Trim()).Append('|')
+                .Append(vm.HasMountedIso ? '1' : '0').Append('|')
+                .Append((vm.MountedIsoPath ?? string.Empty).Trim()).Append(';');
+        }
+
+        return builder.ToString();
     }
 
     public async Task<bool> SetHostNetworkProfileCategoryAsync(string? adapterName, string category)
@@ -10451,6 +11027,89 @@ public partial class MainViewModel : ViewModelBase
             Description = source.Description,
             Created = source.Created,
             Type = source.Type
+        };
+    }
+
+    private static HyperVVmInfo CloneHyperVVmInfo(HyperVVmInfo source)
+    {
+        return new HyperVVmInfo
+        {
+            Name = source.Name,
+            VmId = source.VmId,
+            State = source.State,
+            Status = source.Status,
+            CurrentSwitchName = source.CurrentSwitchName,
+            HasMountedIso = source.HasMountedIso,
+            MountedIsoPath = source.MountedIsoPath
+        };
+    }
+
+    private static HyperVSwitchInfo CloneHyperVSwitchInfo(HyperVSwitchInfo source)
+    {
+        return new HyperVSwitchInfo
+        {
+            Name = source.Name,
+            SwitchType = source.SwitchType,
+            NetAdapterInterfaceDescription = source.NetAdapterInterfaceDescription,
+            AllowManagementOs = source.AllowManagementOs
+        };
+    }
+
+    private static HostNetworkAdapterInfo CloneHostNetworkAdapterInfo(HostNetworkAdapterInfo source)
+    {
+        return new HostNetworkAdapterInfo
+        {
+            AdapterName = source.AdapterName,
+            InterfaceDescription = source.InterfaceDescription,
+            IpAddresses = source.IpAddresses,
+            Subnets = source.Subnets,
+            Gateway = source.Gateway,
+            DnsServers = source.DnsServers,
+            NetworkProfileCategory = source.NetworkProfileCategory,
+            IsDefaultSwitch = source.IsDefaultSwitch
+        };
+    }
+
+    private static HyperVVmNetworkAdapterInfo CloneVmNetworkAdapterInfo(HyperVVmNetworkAdapterInfo source)
+    {
+        return new HyperVVmNetworkAdapterInfo
+        {
+            Name = source.Name,
+            SwitchName = source.SwitchName,
+            MacAddress = source.MacAddress,
+            IpAddresses = [.. source.IpAddresses],
+            Ipv4Address = source.Ipv4Address,
+            Ipv4SubnetMask = source.Ipv4SubnetMask,
+            Ipv4Gateway = source.Ipv4Gateway,
+            GuestComputerName = source.GuestComputerName
+        };
+    }
+
+    private static StartupReadCacheSnapshot CloneStartupReadCacheSnapshot(StartupReadCacheSnapshot source)
+    {
+        return new StartupReadCacheSnapshot
+        {
+            SchemaVersion = source.SchemaVersion,
+            CapturedAtUtc = source.CapturedAtUtc,
+            Vms = source.Vms.Select(CloneHyperVVmInfo).ToList(),
+            Switches = source.Switches.Select(CloneHyperVSwitchInfo).ToList(),
+            HostNetworkAdapters = source.HostNetworkAdapters.Select(CloneHostNetworkAdapterInfo).ToList(),
+            VmNetworkAdapters = source.VmNetworkAdapters
+                .Select(entry => new VmNetworkAdapterCacheEntry
+                {
+                    VmName = entry.VmName,
+                    CachedAtUtc = entry.CachedAtUtc,
+                    Adapters = entry.Adapters.Select(CloneVmNetworkAdapterInfo).ToList()
+                })
+                .ToList(),
+            VmCheckpoints = source.VmCheckpoints
+                .Select(entry => new VmCheckpointCacheEntry
+                {
+                    VmName = entry.VmName,
+                    CachedAtUtc = entry.CachedAtUtc,
+                    Checkpoints = entry.Checkpoints.Select(CloneCheckpointInfo).ToList()
+                })
+                .ToList()
         };
     }
 }

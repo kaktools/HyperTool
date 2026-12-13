@@ -1979,6 +1979,9 @@ public sealed class MainWindow : Window
         actionRow2.Children.Add(_unmountIsoButton);
         actionRow2.Children.Add(CreateIconButton("⟳", "Refresh", _viewModel.RefreshVmStatusCommand));
         actionRow2.Children.Add(CreateIconButton("💾", "Export", _viewModel.ExportSelectedVmCommand));
+        var quickCloneButton = CreateIconButton("🧬", "Clone", _viewModel.CloneSelectedVmCommand);
+        ToolTipService.SetToolTip(quickCloneButton, "Clone: exportiert die ausgewählte VM in einen temporären Staging-Ordner und importiert sie als Kopie mit neuem Namen.");
+        actionRow2.Children.Add(quickCloneButton);
         var quickImportButton = CreateIconButton("📥", "Import", _viewModel.ImportVmCommand);
         ToolTipService.SetToolTip(quickImportButton, "Import: 1) VM-Quellordner wählen. 2) Nur im Kopiermodus ggf. Zielordner verwenden.");
         actionRow2.Children.Add(quickImportButton);
@@ -2675,15 +2678,136 @@ public sealed class MainWindow : Window
         importDestinationGrid.Children.Add(importDestinationBrowseButton);
         importOptionsStack.Children.Add(importDestinationGrid);
 
+        var restoreMatrixCaption = new TextBlock
+        {
+            Text = "Restore-Status (aus letztem JSON-Report)",
+            Opacity = 0.9,
+            Foreground = Application.Current.Resources["TextMutedBrush"] as Brush
+        };
+        importOptionsStack.Children.Add(restoreMatrixCaption);
+
+        var restoreMatrixPanel = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
+            Background = Application.Current.Resources["PanelBackgroundBrush"] as Brush,
+            Padding = new Thickness(10)
+        };
+        var restoreMatrixText = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            FontFamily = new FontFamily("Consolas"),
+            Foreground = Application.Current.Resources["TextPrimaryBrush"] as Brush
+        };
+        restoreMatrixText.SetBinding(TextBlock.TextProperty, new Binding
+        {
+            Source = _viewModel,
+            Path = new PropertyPath(nameof(MainViewModel.RestoreReportMatrixText))
+        });
+        restoreMatrixPanel.Child = restoreMatrixText;
+        importOptionsStack.Children.Add(restoreMatrixPanel);
+
         importOptionsCard.Child = importOptionsStack;
         vmStack.Children.Add(importOptionsCard);
 
+        var cloneOptionsCard = new Border
+        {
+            BorderThickness = new Thickness(1),
+            BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
+            Background = Application.Current.Resources["SurfaceSoftBrush"] as Brush,
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10)
+        };
+
+        var cloneOptionsStack = new StackPanel { Spacing = 8 };
+        cloneOptionsStack.Children.Add(new TextBlock
+        {
+            Text = "VM-Clone Optionen",
+            Opacity = 0.95,
+            Foreground = Application.Current.Resources["TextMutedBrush"] as Brush
+        });
+        cloneOptionsStack.Children.Add(new TextBlock
+        {
+            Text = "Clone erstellt eine VM-Kopie über Export+Import. Name und Zielordner werden hier separat zum Import gepflegt.",
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.85,
+            Foreground = Application.Current.Resources["TextMutedBrush"] as Brush
+        });
+
+        var cloneNameGrid = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        cloneNameGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(140) });
+        cloneNameGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        cloneNameGrid.Children.Add(new TextBlock
+        {
+            Text = "Clone-Name",
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = Application.Current.Resources["TextMutedBrush"] as Brush
+        });
+
+        var cloneNameTextBox = CreateStyledTextBox(_viewModel.CloneRequestedName, "z. B. Dev-VM-clone");
+        cloneNameTextBox.SetBinding(TextBox.TextProperty, new Binding
+        {
+            Source = _viewModel,
+            Path = new PropertyPath(nameof(MainViewModel.CloneRequestedName)),
+            Mode = BindingMode.TwoWay,
+            UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged
+        });
+        Grid.SetColumn(cloneNameTextBox, 1);
+        cloneNameGrid.Children.Add(cloneNameTextBox);
+        cloneOptionsStack.Children.Add(cloneNameGrid);
+
+        var cloneDestinationGrid = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        cloneDestinationGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(140) });
+        cloneDestinationGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        cloneDestinationGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        cloneDestinationGrid.Children.Add(new TextBlock
+        {
+            Text = "Clone-Zielordner",
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = Application.Current.Resources["TextMutedBrush"] as Brush
+        });
+        var cloneDestinationTextBox = CreateStyledTextBox(_viewModel.CloneDestinationPath, @"z. B. D:\HyperV\Clones");
+        cloneDestinationTextBox.SetBinding(TextBox.TextProperty, new Binding
+        {
+            Source = _viewModel,
+            Path = new PropertyPath(nameof(MainViewModel.CloneDestinationPath)),
+            Mode = BindingMode.TwoWay,
+            UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged
+        });
+        Grid.SetColumn(cloneDestinationTextBox, 1);
+        cloneDestinationGrid.Children.Add(cloneDestinationTextBox);
+
+        var cloneDestinationBrowseButton = CreateIconButton("📁", "Ordner wählen", onClick: (_, _) =>
+        {
+            var folderPath = new UiInteropService().PickFolderPath("Clone-Zielordner auswählen");
+            if (string.IsNullOrWhiteSpace(folderPath))
+            {
+                return;
+            }
+
+            _viewModel.CloneDestinationPath = folderPath;
+        });
+        Grid.SetColumn(cloneDestinationBrowseButton, 2);
+        cloneDestinationGrid.Children.Add(cloneDestinationBrowseButton);
+        cloneOptionsStack.Children.Add(cloneDestinationGrid);
+
+        cloneOptionsCard.Child = cloneOptionsStack;
+        vmStack.Children.Add(cloneOptionsCard);
+
         var vmButtonsGrid = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 2, 0, 0) };
+        vmButtonsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         vmButtonsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var importButton = CreateIconButton("📥", "VM importieren", _viewModel.ImportVmCommand);
         importButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         ToolTipService.SetToolTip(importButton, "Ablauf: 1) Quellordner der VM auswählen. 2) Nur bei 'Kopieren' wird ein Zielordner genutzt.");
         vmButtonsGrid.Children.Add(importButton);
+
+        var cloneButton = CreateIconButton("🧬", "VM klonen", _viewModel.CloneSelectedVmCommand);
+        cloneButton.HorizontalAlignment = HorizontalAlignment.Stretch;
+        ToolTipService.SetToolTip(cloneButton, "Clone nutzt die eigenen Clone-Optionen (Name/Zielordner) aus diesem Bereich.");
+        Grid.SetColumn(cloneButton, 1);
+        vmButtonsGrid.Children.Add(cloneButton);
 
         vmStack.Children.Add(vmButtonsGrid);
         vmSection.Child = vmStack;

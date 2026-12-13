@@ -26,7 +26,7 @@ namespace HyperTool.Guest;
 
 public sealed partial class App : Application
 {
-    private const string CurrentGuestWhatsNewNoticeVersion = "2026-08-v271-shutdown-hardening";
+    private const string CurrentGuestWhatsNewNoticeVersion = "2026-12-v272-release";
     private const int GuestSessionEndingCleanupTimeoutSeconds = 22;
     private const int GuestSessionEndingDisconnectPipelineTimeoutSeconds = 12;
     private const int GuestSessionEndingDisconnectDrainSeconds = 6;
@@ -78,6 +78,8 @@ public sealed partial class App : Application
     private static readonly TimeSpan UsbRefreshBackgroundMinInterval = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan UsbRefreshBackgroundDebounce = TimeSpan.FromMilliseconds(900);
     private static readonly TimeSpan UsbRefreshPushDebounce = TimeSpan.FromMilliseconds(600);
+    private const int GuestUsbRefreshPendingQueueMaxEntries = 24;
+    private const int GuestUsbRefreshMergedTriggerMaxLength = 180;
     private const string GuestWindowTitle = "HyperTool Guest";
     private const string GuestHeadline = "HyperTool Guest";
     private const string GuestIconUri = "ms-appx:///Assets/HyperTool.Guest.Icon.Transparent.png";
@@ -3750,7 +3752,7 @@ public sealed partial class App : Application
         var request = new UsbRefreshRequest
         {
             Reason = reason,
-            Trigger = string.IsNullOrWhiteSpace(trigger) ? "unspecified" : trigger,
+            Trigger = NormalizeUsbRefreshTrigger(trigger),
             EmitLogs = emitLogs,
             BypassRateLimit = bypassRateLimit,
             ForceHostIdentityRefresh = forceHostIdentityRefresh,
@@ -3782,15 +3784,35 @@ public sealed partial class App : Application
                 }
                 else
                 {
-                    _usbRefreshPendingQueue.Enqueue(request);
-
-                    GuestLogger.Debug("usb.refresh.queued_pending", "USB-Refresh wurde ohne Zusammenführen in die Warteschlange gestellt.", new
+                    if (_usbRefreshPendingQueue.Count >= GuestUsbRefreshPendingQueueMaxEntries)
                     {
-                        incomingReason = request.Reason,
-                        incomingTrigger = request.Trigger,
-                        queueLength = _usbRefreshPendingQueue.Count,
-                        mergeEnabled = false
-                    });
+                        _usbRefreshPendingRequest = MergeUsbRefreshRequests(_usbRefreshPendingRequest, request);
+
+                        GuestLogger.Debug("usb.refresh.queue_overflow_coalesced", "USB-Refresh-Queue war voll; Anfrage wurde in Pending-Merge koalesziert.", new
+                        {
+                            incomingReason = request.Reason,
+                            incomingTrigger = request.Trigger,
+                            queueLength = _usbRefreshPendingQueue.Count,
+                            queueLimit = GuestUsbRefreshPendingQueueMaxEntries,
+                            pendingReason = _usbRefreshPendingRequest.Reason,
+                            pendingTrigger = _usbRefreshPendingRequest.Trigger,
+                            mergedCount = _usbRefreshPendingRequest.MergedCount,
+                            mergeEnabled = false
+                        });
+                    }
+                    else
+                    {
+                        _usbRefreshPendingQueue.Enqueue(request);
+
+                        GuestLogger.Debug("usb.refresh.queued_pending", "USB-Refresh wurde ohne Zusammenführen in die Warteschlange gestellt.", new
+                        {
+                            incomingReason = request.Reason,
+                            incomingTrigger = request.Trigger,
+                            queueLength = _usbRefreshPendingQueue.Count,
+                            queueLimit = GuestUsbRefreshPendingQueueMaxEntries,
+                            mergeEnabled = false
+                        });
+                    }
                 }
 
                 return _usbDevices;
@@ -4429,9 +4451,13 @@ public sealed partial class App : Application
                     hostAddress = hostResolution.ResolvedIpv4,
                     hostSource = hostResolution.Source,
                     hostInput = hostResolution.RawInput,
-                    transportPath = fallbackToIpUsed
-                        ? "hyperv"
-                        : (string.Equals(hostResolution.Source, "hyperv-socket", StringComparison.OrdinalIgnoreCase) ? "hyperv" : "hyperv"),
+                    transportPath = !useRemoteHostList
+                        ? "local"
+                        : (fallbackToIpUsed
+                            ? "ip-fallback"
+                            : (string.Equals(hostResolution.Source, "hyperv-socket", StringComparison.OrdinalIgnoreCase)
+                                ? "hyperv-socket"
+                                : "remote-ip")),
                     fallbackToIpUsed,
                     fallbackHostAddress,
                     fallbackReason,
@@ -4466,8 +4492,12 @@ public sealed partial class App : Application
                 hostSource = hostResolution.Source,
                 hostInput = hostResolution.RawInput,
                 transportPath = fallbackToIpUsedForLog
-                    ? "hyperv"
-                    : (string.Equals(hostResolution.Source, "hyperv-socket", StringComparison.OrdinalIgnoreCase) ? "hyperv" : "hyperv"),
+                    ? "ip-fallback"
+                    : (!string.IsNullOrWhiteSpace(hostResolution.ResolvedIpv4)
+                        ? (string.Equals(hostResolution.Source, "hyperv-socket", StringComparison.OrdinalIgnoreCase)
+                            ? "hyperv-socket"
+                            : "remote-ip")
+                        : "local"),
                 hostResolutionFailure = hostResolution.FailureReason,
                 mergedCount
             });
@@ -4517,10 +4547,7 @@ public sealed partial class App : Application
         }
 
         var winner = current.Priority >= incoming.Priority ? current : incoming;
-
-        var mergedTrigger = string.Equals(current.Trigger, incoming.Trigger, StringComparison.OrdinalIgnoreCase)
-            ? winner.Trigger
-            : string.Concat(current.Trigger, "|", incoming.Trigger);
+        var mergedTrigger = BuildMergedUsbRefreshTrigger(current.Trigger, incoming.Trigger, winner.Trigger);
 
         return new UsbRefreshRequest
         {
@@ -4538,6 +4565,32 @@ public sealed partial class App : Application
                 : incoming.LastRequestedAtUtc,
             MergedCount = current.MergedCount + incoming.MergedCount + 1
         };
+    }
+
+    private static string BuildMergedUsbRefreshTrigger(string currentTrigger, string incomingTrigger, string fallbackTrigger)
+    {
+        var left = NormalizeUsbRefreshTrigger(currentTrigger);
+        var right = NormalizeUsbRefreshTrigger(incomingTrigger);
+
+        if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
+        {
+            return NormalizeUsbRefreshTrigger(fallbackTrigger);
+        }
+
+        var merged = string.Concat(left, "|", right);
+        if (merged.Length <= GuestUsbRefreshMergedTriggerMaxLength)
+        {
+            return merged;
+        }
+
+        return merged.Substring(0, GuestUsbRefreshMergedTriggerMaxLength);
+    }
+
+    private static string NormalizeUsbRefreshTrigger(string? trigger)
+    {
+        return string.IsNullOrWhiteSpace(trigger)
+            ? "unspecified"
+            : trigger.Trim();
     }
 
     private static bool UsbDeviceListsMatch(IReadOnlyList<UsbIpDeviceInfo> current, IReadOnlyList<UsbIpDeviceInfo> next)
@@ -6955,6 +7008,8 @@ public sealed partial class App : Application
         var aggressiveBackgroundMode = false;
         var hasTransportCriticalContext = false;
         var hasUiVisibleContext = false;
+        var hasAttachedDevice = false;
+        var hasAutoConnectProfile = false;
 
         await _usbRefreshGate.WaitAsync();
         try
@@ -6962,6 +7017,8 @@ public sealed partial class App : Application
             aggressiveBackgroundMode = IsUsbBackgroundOperationsEnabled();
             hasTransportCriticalContext = HasActiveUsbCommunicationContext();
             hasUiVisibleContext = IsUsbUiVisibleContext();
+            hasAttachedDevice = HasAttachedUsbDevice();
+            hasAutoConnectProfile = HasConfiguredUsbAutoConnect();
 
             ApplyUsbPushCatalogSnapshot(notification, eventId);
         }
@@ -6996,6 +7053,21 @@ public sealed partial class App : Application
             return;
         }
 
+        if (hasAttachedDevice && !hasAutoConnectProfile)
+        {
+            GuestLogger.Debug("usb.push.share_changed.snapshot_only_attached", "Push-Snapshot wurde angewendet; Transport-Refresh bei lokal attached Gerät ohne Auto-Connect-Profil ausgelassen.", new
+            {
+                eventId,
+                aggressiveBackgroundMode,
+                hasTransportCriticalContext,
+                hasUiVisibleContext,
+                hasAttachedDevice,
+                hasAutoConnectProfile,
+                resultingCount = _usbDevices.Count
+            });
+            return;
+        }
+
         var minRefreshInterval = aggressiveBackgroundMode && hasTransportCriticalContext
             ? UsbPushRefreshMinInterval
             : TimeSpan.FromSeconds(2);
@@ -7016,7 +7088,7 @@ public sealed partial class App : Application
             resultingCount = _usbDevices.Count
         });
 
-        var forceHostIdentityRefresh = hasTransportCriticalContext;
+        var forceHostIdentityRefresh = hasAutoConnectProfile;
         var trigger = forceHostIdentityRefresh ? "push-share-changed-aggressive" : "push-share-changed-lightweight";
 
         _ = RefreshUsbDevicesAsync(

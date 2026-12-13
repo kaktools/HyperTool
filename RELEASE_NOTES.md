@@ -1,5 +1,29 @@
 # HyperTool Release Notes
 
+## v2.7.2
+
+### Verbessert
+
+- Host USB-Diagnose-Refresh-Härtung:
+	- Connect/Disconnect-Bursts werden jetzt pro Geräte-/VM-Scope dedupliziert.
+	- Debounce-Scheduling ist nicht mehr global monolithisch, sodass parallele Events aus mehreren VMs/Geräten sich nicht gegenseitig weg-canceln.
+- Guest USB-Push/Refresh-Pipeline weiter stabilisiert:
+	- Queue-Overflow wird koalesziert statt ungebremst aufzustauen.
+	- Attach-only-Kontexte ohne Auto-Connect lösen weniger unnötige Transport-Refreshes aus.
+	- Transportpfad-Telemetrie präzisiert (`hyperv-socket`, `remote-ip`, `ip-fallback`, `local`).
+- Host VM-Management erweitert:
+	- Neuer dedizierter Clone-Flow als First-Class-Aktion im VM-Menü.
+
+### Neu
+
+- VM-Transfer-Reports:
+	- Export/Import/Clone erzeugen JSON-Operations-Reports unter `%LOCALAPPDATA%/HyperTool/transfer-reports`.
+	- Reports enthalten Outcome, Verifikationsstatus und Warnhinweise zur schnelleren Betriebsdiagnose.
+
+### Tests
+
+- Neue Unit-Tests für den Transfer-Report-Service (Persistenz und Artefakt-Erkennung).
+
 ## v2.7.1
 
 ### Verbessert

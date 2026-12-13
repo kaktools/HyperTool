@@ -4,7 +4,7 @@ HyperTool ist ein WinUI-3 Toolset für Hyper-V-Host und Windows-Guest mit Fokus 
 
 ## Aktueller Release-Stand
 
-- Version: **v2.7.1**
+- Version: **v2.7.2**
 - Windows-Shutdown für Host und Guest verbessert: SessionEnding hält HyperTool jetzt länger aktiv, damit USB-Detach/Unshare sauber abgeschlossen werden kann.
 - USB-Cleanup beim Herunterfahren läuft im sicheren Shutdown-Modus ohne späte Elevation-/Service-Starts; dadurch treten PowerShell-/sc.exe-Fehler beim Windows-Exit seltener auf.
 - Geräte werden beim direkten Windows-Herunterfahren zuverlässiger freigegeben und sind danach schneller wieder für Attach in anderen VMs verfügbar.
@@ -12,6 +12,9 @@ HyperTool ist ein WinUI-3 Toolset für Hyper-V-Host und Windows-Guest mit Fokus 
 - Performance bei vielen VMs bleibt optimiert: VM-ID-basierte Einzelabfragen und gezielter Tray-Refresh statt unnötiger Vollabfragen.
 - Guest->Host Netzwerkwechsel aktualisiert Host-Menübereich Netzwerk & Adapter, Status-Chips und Tasktray konsistent.
 - Guest USB-Zustände sind klarer erkennbar: Connected, Attached und Busy werden als deutlich sichtbare Status-Badges hervorgehoben.
+- Host-Diagnose-Refresh bei schnellen USB Connect/Disconnect-Bursts ist robuster: dedupliziert pro Geräte-/VM-Scope statt globalem Weg-Canceln.
+- Neuer dedizierter VM-Clone-Flow im Host: ausgewählte VM als Kopie klonen (Export+Import als geführter Ablauf).
+- VM-Transfer-Audit ergänzt: Export/Import/Clone schreiben deterministische Operations-Reports für Verifikation und Troubleshooting.
 - Hinweisdialog beim ersten Start nach Update auf den aktuellen Release-Stand angepasst.
 
 ## Projekte
@@ -26,6 +29,7 @@ HyperTool ist ein WinUI-3 Toolset für Hyper-V-Host und Windows-Guest mit Fokus 
 ### Host (HyperTool.exe)
 
 - VM-Aktionen: Start, Stop, Hard Off, Restart, Konsole.
+- VM-Clone als First-Class-Aktion im Host-Menü (inklusive Namenskonflikt-/Fallback-Behandlung über Import-Pipeline).
 - VM löschen: per VM-Menü/Rechtsklick mit Bestätigungsdialog; entfernt die VM aus Hyper-V.
 - Netzwerk: adaptergenaues Switch-Handling (auch Multi-NIC).
 - Hyper-V Switch-Verwaltung in den Einstellungen: Switch erstellen, bearbeiten und löschen.
@@ -179,6 +183,7 @@ Hinweis zur Zuständigkeit:
 
 - Host: %LOCALAPPDATA%/HyperTool/logs (Fallback je nach Startkontext)
 - Guest: %ProgramData%/HyperTool/logs
+- Transfer-Reports (Host): %LOCALAPPDATA%/HyperTool/transfer-reports (JSON-Audit für Export/Import/Clone)
 - Guest: Erfolgreicher Transporttest erzeugt `usb.transport.hyperv.test.stable` und nach erfolgreichem Ack `usb.transport.hyperv.test.stable.host_ack`.
 - Host: Erfolgreiche Guest-Diagnose mit Socket+Registry `OK` wird als `Hyper-V socket stability confirmed by guest diagnostics` protokolliert.
 

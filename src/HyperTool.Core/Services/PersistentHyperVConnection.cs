@@ -109,9 +109,15 @@ public sealed class PersistentHyperVConnection : IAsyncDisposable, IDisposable
             return;
         }
 
+        using var telemetryScope = OrchestrationTelemetry.Begin(
+            operation: "socket.reconnect",
+            source: "PersistentHyperVConnection.EnsureConnectedAsync",
+            fingerprint: $"purpose:{_purpose}|service:{_serviceId:N}");
+
         var now = DateTimeOffset.UtcNow;
         if (now < _circuitOpenUntilUtc)
         {
+            telemetryScope.MarkFailure("circuit-open");
             throw new SocketException((int)SocketError.NoBufferSpaceAvailable);
         }
 
@@ -120,6 +126,7 @@ public sealed class PersistentHyperVConnection : IAsyncDisposable, IDisposable
         {
             if (IsConnected)
             {
+                telemetryScope.MarkSuccess("already-connected-after-gate");
                 return;
             }
 
@@ -152,6 +159,7 @@ public sealed class PersistentHyperVConnection : IAsyncDisposable, IDisposable
                     _connectionId = Guid.NewGuid().ToString("N");
                     _openedAtUtc = DateTimeOffset.UtcNow;
                     HyperVSocketConnectionMetrics.OnOpened(_purpose);
+                    telemetryScope.MarkSuccess($"connected|attempt:{attempt}|connection:{_connectionId}");
                     return;
                 }
                 catch (Exception ex)
@@ -176,6 +184,7 @@ public sealed class PersistentHyperVConnection : IAsyncDisposable, IDisposable
                 }
             }
 
+            telemetryScope.MarkFailure("connect-failed", lastError);
             throw new InvalidOperationException($"Failed to connect Hyper-V channel '{_purpose}'.", lastError);
         }
         finally

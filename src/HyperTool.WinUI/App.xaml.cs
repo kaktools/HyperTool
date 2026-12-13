@@ -32,7 +32,7 @@ namespace HyperTool.WinUI;
 
 public sealed partial class App : Application
 {
-    private const string CurrentHostWhatsNewNoticeVersion = "2026-08-v271-shutdown-hardening";
+    private const string CurrentHostWhatsNewNoticeVersion = "2026-12-v272-release-clone";
     private const int HostSessionEndingCleanupTimeoutSeconds = 22;
     private const int HostUsbAutoRefreshFastSeconds = 2;
     private const int HostUsbAutoRefreshSlowSeconds = 3;
@@ -90,7 +90,8 @@ public sealed partial class App : Application
     private CancellationTokenSource? _resourceMonitorCts;
     private Task? _resourceMonitorTask;
     private readonly SystemResourceSampler _hostResourceSampler = new();
-    private CancellationTokenSource? _usbEventRefreshCts;
+    private readonly object _usbEventRefreshSync = new();
+    private readonly Dictionary<string, CancellationTokenSource> _usbEventRefreshCtsByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _hostUsbRefreshGate = new(1, 1);
     private DateTimeOffset _lastHostUsbRefreshUtc = DateTimeOffset.MinValue;
     private int _hostUsbRefreshReplayRequested;
@@ -476,6 +477,7 @@ public sealed partial class App : Application
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
                 "Wichtige Hinweise:",
+                "- VM-Klonen ist jetzt als dedizierte Host-Aktion verfügbar (geführter Clone-Flow über Export+Import).",
                 "- Windows-Shutdown wurde für Host+Guest gehärtet: USB-Cleanup startet früher und läuft mit erweitertem Zeitbudget.",
                 "- USB-Detach/Unshare beim Herunterfahren bleibt im Safe-Mode (ohne späte Elevation-/Service-Starts), um PowerShell-/sc.exe-Fehler zu vermeiden.",
                 "- SessionEnding blockt Windows jetzt kurz länger, damit aktive USB-Verbindungen sauber gelöst und für andere VMs wieder frei werden."
@@ -2336,14 +2338,21 @@ public sealed partial class App : Application
             Log.Information("USB cleanup on shutdown running in safe mode because OS session ending is in progress.");
         }
 
+        using var telemetryScope = OrchestrationTelemetry.Begin(
+            operation: "host.shutdown.usb-cleanup",
+            source: "App.ExecuteUsbShutdownCleanupAsync",
+            fingerprint: $"session-ending:{sessionEndingActive}|forced:{forceCleanupDuringSessionEnding}");
+
         if (_mainViewModel is null)
         {
+            telemetryScope.MarkSuccess("skipped-no-mainviewmodel");
             return;
         }
 
         if (!_mainViewModel.UsbUnshareOnExit && !forceCleanupDuringSessionEnding)
         {
             Log.Information("USB cleanup on shutdown skipped by setting (UsbUnshareOnExit=false).");
+            telemetryScope.MarkSuccess("skipped-by-setting");
             return;
         }
 
@@ -2356,10 +2365,12 @@ public sealed partial class App : Application
         {
             var detachOnly = sessionEndingActive;
             await _mainViewModel.UnshareAllSharedUsbOnShutdownAsync(detachOnlyDuringSessionEnding: detachOnly);
+            telemetryScope.MarkSuccess(detachOnly ? "detach-only" : "full-cleanup");
         }
         catch (Exception ex)
         {
             Log.Warning(ex, "USB cleanup on shutdown failed.");
+            telemetryScope.MarkFailure("cleanup-failed", ex);
         }
     }
 
@@ -2677,39 +2688,72 @@ public sealed partial class App : Application
 
     private void StopUsbEventRefreshScheduling()
     {
-        try
+        List<CancellationTokenSource> activeRefreshSchedules;
+        lock (_usbEventRefreshSync)
         {
-            _usbEventRefreshCts?.Cancel();
-        }
-        catch
-        {
+            activeRefreshSchedules = _usbEventRefreshCtsByKey.Values.ToList();
+            _usbEventRefreshCtsByKey.Clear();
         }
 
-        _usbEventRefreshCts?.Dispose();
-        _usbEventRefreshCts = null;
+        foreach (var scheduleCts in activeRefreshSchedules)
+        {
+            try
+            {
+                scheduleCts.Cancel();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                scheduleCts.Dispose();
+            }
+        }
     }
 
     private void TriggerHostUsbRefreshForDiagnosticsEvent(string eventType, string? busId, string? hardwareId, string? sourceVmId, string? guestComputerName)
     {
+        var refreshSchedulingKey = BuildUsbDiagnosticsRefreshSchedulingKey(eventType, busId, hardwareId, sourceVmId, guestComputerName);
         Log.Debug(
-            "trace.host.usb_refresh.schedule EventType={EventType}; BusId={BusId}; HardwareId={HardwareId}; SourceVmId={SourceVmId}; GuestComputerName={GuestComputerName}",
+            "trace.host.usb_refresh.schedule EventType={EventType}; BusId={BusId}; HardwareId={HardwareId}; SourceVmId={SourceVmId}; GuestComputerName={GuestComputerName}; SchedulingKey={SchedulingKey}",
             eventType,
             busId,
             hardwareId,
             sourceVmId,
-            guestComputerName);
+            guestComputerName,
+            refreshSchedulingKey);
 
-        try
+        var refreshCts = new CancellationTokenSource();
+        CancellationTokenSource? previousCts = null;
+
+        lock (_usbEventRefreshSync)
         {
-            _usbEventRefreshCts?.Cancel();
-        }
-        catch
-        {
+            if (_usbEventRefreshCtsByKey.TryGetValue(refreshSchedulingKey, out previousCts))
+            {
+                _usbEventRefreshCtsByKey[refreshSchedulingKey] = refreshCts;
+            }
+            else
+            {
+                _usbEventRefreshCtsByKey.Add(refreshSchedulingKey, refreshCts);
+            }
         }
 
-        _usbEventRefreshCts?.Dispose();
-        _usbEventRefreshCts = new CancellationTokenSource();
-        var refreshToken = _usbEventRefreshCts.Token;
+        if (previousCts is not null)
+        {
+            try
+            {
+                previousCts.Cancel();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                previousCts.Dispose();
+            }
+        }
+
+        var refreshToken = refreshCts.Token;
 
         _ = Task.Run(async () =>
         {
@@ -2717,12 +2761,13 @@ public sealed partial class App : Application
             {
                 await Task.Delay(HostUsbRefreshEventDebounceInterval, refreshToken);
                 Log.Debug(
-                    "trace.host.usb_refresh.execute EventType={EventType}; BusId={BusId}; HardwareId={HardwareId}; SourceVmId={SourceVmId}; GuestComputerName={GuestComputerName}",
+                    "trace.host.usb_refresh.execute EventType={EventType}; BusId={BusId}; HardwareId={HardwareId}; SourceVmId={SourceVmId}; GuestComputerName={GuestComputerName}; SchedulingKey={SchedulingKey}",
                     eventType,
                     busId,
                     hardwareId,
                     sourceVmId,
-                    guestComputerName);
+                    guestComputerName,
+                    refreshSchedulingKey);
                 await RefreshHostUsbDevicesSafeAsync(force: true);
             }
             catch (OperationCanceledException)
@@ -2731,6 +2776,19 @@ public sealed partial class App : Application
             catch (Exception ex)
             {
                 Log.Debug(ex, "Deferred host USB refresh after diagnostics event failed.");
+            }
+            finally
+            {
+                lock (_usbEventRefreshSync)
+                {
+                    if (_usbEventRefreshCtsByKey.TryGetValue(refreshSchedulingKey, out var current)
+                        && ReferenceEquals(current, refreshCts))
+                    {
+                        _usbEventRefreshCtsByKey.Remove(refreshSchedulingKey);
+                    }
+                }
+
+                refreshCts.Dispose();
             }
         }, refreshToken);
     }
@@ -2750,6 +2808,11 @@ public sealed partial class App : Application
             return;
         }
 
+        using var telemetryScope = OrchestrationTelemetry.Begin(
+            operation: "host.usb.refresh.safe",
+            source: "App.RefreshHostUsbDevicesSafeAsync",
+            fingerprint: $"force:{force}");
+
         if (!await _hostUsbRefreshGate.WaitAsync(0))
         {
             // Avoid replay storms from periodic background ticks while a long refresh is running.
@@ -2758,6 +2821,10 @@ public sealed partial class App : Application
             {
                 Interlocked.Exchange(ref _hostUsbRefreshReplayRequested, 1);
             }
+
+            telemetryScope.MarkSuccess(force
+                ? "gate-busy-replay-requested"
+                : "gate-busy-skipped");
 
             return;
         }
@@ -2791,6 +2858,7 @@ public sealed partial class App : Application
                         }
                     }))
                 {
+                    telemetryScope.MarkFailure("dispatcher-enqueue-failed");
                     return;
                 }
 
@@ -2809,10 +2877,17 @@ public sealed partial class App : Application
                 newFingerprint is not null && !string.Equals(newFingerprint, _lastUsbShareStateFingerprint, StringComparison.Ordinal),
                 _usbChangeNotificationHostListener?.SubscriberCount ?? 0);
 
+            telemetryScope.MarkSuccess($"fingerprint:{newFingerprint ?? string.Empty}|subs:{_usbChangeNotificationHostListener?.SubscriberCount ?? 0}");
+
             if (!string.IsNullOrWhiteSpace(newFingerprint))
             {
                 _ = TryScheduleUsbPushBroadcastForFingerprint(newFingerprint, "host-refresh");
             }
+        }
+        catch (Exception ex)
+        {
+            telemetryScope.MarkFailure("refresh-exception", ex);
+            throw;
         }
         finally
         {
@@ -2898,6 +2973,17 @@ public sealed partial class App : Application
             }
 
             var nowUtc = DateTimeOffset.UtcNow;
+            var subscriberCount = _usbChangeNotificationHostListener?.SubscriberCount ?? 0;
+            if (subscriberCount <= 0)
+            {
+                // Keep the baseline in sync while no guests are listening to avoid
+                // pointless deferred broadcast scheduling during idle periods.
+                _lastUsbShareStateFingerprint = fingerprint;
+                _lastUsbPushBroadcastUtc = nowUtc;
+                _pendingUsbShareStateFingerprint = string.Empty;
+                return false;
+            }
+
             var elapsedSinceLastBroadcast = nowUtc - _lastUsbPushBroadcastUtc;
             if (elapsedSinceLastBroadcast >= UsbPushBroadcastMinInterval)
             {
@@ -3341,7 +3427,8 @@ public sealed partial class App : Application
             return true;
         }
 
-        var dedupeKey = eventType.ToLowerInvariant() + ":" + correlationKey;
+        var refreshEventGroup = BuildUsbDiagnosticsRefreshEventGroup(eventType);
+        var dedupeKey = refreshEventGroup + ":" + correlationKey;
         var now = DateTimeOffset.UtcNow;
 
         lock (_usbDisconnectDebounceSync)
@@ -3369,6 +3456,26 @@ public sealed partial class App : Application
         }
 
         return true;
+    }
+
+    private static string BuildUsbDiagnosticsRefreshSchedulingKey(string eventType, string? busId, string? hardwareId, string? sourceVmId, string? guestComputerName)
+    {
+        var refreshEventGroup = BuildUsbDiagnosticsRefreshEventGroup(eventType);
+        var correlationKey = BuildUsbDisconnectCorrelationKey(busId, hardwareId, sourceVmId, guestComputerName);
+        return string.IsNullOrWhiteSpace(correlationKey)
+            ? refreshEventGroup + ":" + BuildUsbDiagnosticsScope(sourceVmId, guestComputerName)
+            : refreshEventGroup + ":" + correlationKey;
+    }
+
+    private static string BuildUsbDiagnosticsRefreshEventGroup(string eventType)
+    {
+        if (string.Equals(eventType, "usb-connected", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(eventType, "usb-disconnected", StringComparison.OrdinalIgnoreCase))
+        {
+            return "usb-connection-change";
+        }
+
+        return eventType.Trim().ToLowerInvariant();
     }
 
     private static string NormalizeUsbHardwareIdForCorrelation(string hardwareId)
@@ -3574,7 +3681,8 @@ public sealed partial class App : Application
                     resourceMonitorLoopFailures = _metricResourceMonitorLoopFailures,
                     usbPushBroadcastAttempts = _metricUsbPushBroadcastAttempts,
                     usbPushBroadcastFailures = _metricUsbPushBroadcastFailures,
-                    lastSharedFolderFileServiceActivityUtc = _sharedFolderFileServiceLastActivityUtc
+                    lastSharedFolderFileServiceActivityUtc = _sharedFolderFileServiceLastActivityUtc,
+                    orchestration = OrchestrationTelemetry.GetSnapshot()
                 },
                 lastFailures = new
                 {
