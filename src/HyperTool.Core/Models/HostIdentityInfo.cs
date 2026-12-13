@@ -11,6 +11,8 @@ public sealed class HostFeatureAvailability
     public List<UsbDeviceHostDescriptionEntry> UsbDeviceDescriptions { get; set; } = [];
 
     public List<UsbDeviceAttachmentEntry> UsbDeviceAttachments { get; set; } = [];
+
+    public List<UsbDeviceShareStateEntry> UsbDeviceShares { get; set; } = [];
 }
 
 public sealed class UsbDeviceHostDescriptionEntry
@@ -31,6 +33,13 @@ public sealed class UsbDeviceAttachmentEntry
     public string GuestVmName { get; set; } = string.Empty;
 
     public string ClientIpAddress { get; set; } = string.Empty;
+}
+
+public sealed class UsbDeviceShareStateEntry
+{
+    public string BusId { get; set; } = string.Empty;
+
+    public string PersistedGuid { get; set; } = string.Empty;
 }
 
 public sealed class HostIdentityInfo

@@ -2797,7 +2797,7 @@ public partial class MainViewModel : ViewModelBase
 
         var hadPreviousSelection = SelectedUsbDevice is not null;
         var previouslySelectedSelectionKey = hadPreviousSelection
-            ? BuildUsbSelectionKey(SelectedUsbDevice!)
+            ? BuildUsbRuntimeSelectionKey(SelectedUsbDevice!)
             : string.Empty;
         var previousUsbSnapshot = UsbDevices.ToList();
         UsbStatusText = "USB-Geräte werden geladen...";
@@ -2921,25 +2921,45 @@ public partial class MainViewModel : ViewModelBase
             }
             catch (Exception ex)
             {
-                UsbDevices.Clear();
-                _lastFullUsbInventorySnapshot = [];
-                SelectedUsbDevice = null;
-                UsbStatusText = BuildUsbUnavailableStatus(ex.Message);
+                var preservePreviousSnapshot = previousUsbSnapshot.Count > 0
+                    && !IsUsbRuntimeMissing(ex.Message)
+                    && IsTransientUsbInventoryFailure(ex.Message);
 
-                if (IsUsbRuntimeMissing(ex.Message))
+                if (preservePreviousSnapshot)
                 {
-                    UsbRuntimeAvailable = false;
-                    UsbRuntimeHintText = "USB-Funktion deaktiviert: usbipd-win ist nicht installiert. Quelle: https://github.com/dorssel/usbipd-win";
+                    UsbStatusText = $"USB-Refresh temporär fehlgeschlagen (letzter Stand beibehalten): {ex.Message}";
+                    NotifyTrayStateChanged();
+
+                    if (showNotification)
+                    {
+                        AddNotification(UsbStatusText, "Warning");
+                    }
+
+                    LogHostDebug("host.usb.load.failed.transient_keep_previous Message={Message}; PreviousCount={PreviousCount}", ex.Message, previousUsbSnapshot.Count);
+                }
+                else
+                {
+                    UsbDevices.Clear();
+                    _lastFullUsbInventorySnapshot = [];
+                    SelectedUsbDevice = null;
+                    UsbStatusText = BuildUsbUnavailableStatus(ex.Message);
+
+                    if (IsUsbRuntimeMissing(ex.Message))
+                    {
+                        UsbRuntimeAvailable = false;
+                        UsbRuntimeHintText = "USB-Funktion deaktiviert: usbipd-win ist nicht installiert. Quelle: https://github.com/dorssel/usbipd-win";
+                    }
+
+                    NotifyTrayStateChanged();
+
+                    if (showNotification)
+                    {
+                        AddNotification(UsbStatusText, "Warning");
+                    }
+
+                    LogHostDebug("host.usb.load.failed Message={Message}", ex.Message);
                 }
 
-                NotifyTrayStateChanged();
-
-                if (showNotification)
-                {
-                    AddNotification(UsbStatusText, "Warning");
-                }
-
-                LogHostDebug("host.usb.load.failed Message={Message}", ex.Message);
                 refreshFailed = true;
                 refreshFailureReason = ex.Message;
 
@@ -2955,7 +2975,7 @@ public partial class MainViewModel : ViewModelBase
 
             var previousBySelectionKey = previousUsbSnapshot
                 .Where(device => device is not null)
-                .GroupBy(BuildUsbSelectionKey, StringComparer.OrdinalIgnoreCase)
+                .GroupBy(BuildUsbRuntimeSelectionKey, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
 
             TryMigrateLegacyUsbIdentityKeys(preparedDevices);
@@ -2988,7 +3008,7 @@ public partial class MainViewModel : ViewModelBase
                 if (device.IsAttached
                     && string.IsNullOrWhiteSpace((device.AttachedGuestComputerName ?? string.Empty).Trim()))
                 {
-                    var selectionKey = BuildUsbSelectionKey(device);
+                    var selectionKey = BuildUsbRuntimeSelectionKey(device);
                     if (!string.IsNullOrWhiteSpace(selectionKey)
                         && previousBySelectionKey.TryGetValue(selectionKey, out var previousDevice)
                         && previousDevice.IsAttached
@@ -3019,16 +3039,20 @@ public partial class MainViewModel : ViewModelBase
                 else if (UsbDeviceIdentitySetMatch(UsbDevices, preparedDevices))
                 {
                     var preparedBySelectionKey = preparedDevices
-                        .GroupBy(BuildUsbSelectionKey, StringComparer.OrdinalIgnoreCase)
-                        .ToDictionary(group => group.Key, group => group.First(), StringComparer.OrdinalIgnoreCase);
+                        .GroupBy(BuildUsbRuntimeSelectionKey, StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(
+                            group => group.Key,
+                            group => new Queue<UsbIpDeviceInfo>(group),
+                            StringComparer.OrdinalIgnoreCase);
 
                     for (var i = 0; i < UsbDevices.Count; i++)
                     {
-                        var selectionKey = BuildUsbSelectionKey(UsbDevices[i]);
+                        var selectionKey = BuildUsbRuntimeSelectionKey(UsbDevices[i]);
                         if (!string.IsNullOrWhiteSpace(selectionKey)
-                            && preparedBySelectionKey.TryGetValue(selectionKey, out var prepared))
+                            && preparedBySelectionKey.TryGetValue(selectionKey, out var preparedQueue)
+                            && preparedQueue.Count > 0)
                         {
-                            UsbDevices[i] = prepared;
+                            UsbDevices[i] = preparedQueue.Dequeue();
                         }
                     }
                 }
@@ -3044,7 +3068,7 @@ public partial class MainViewModel : ViewModelBase
 
             var restoredSelection = UsbDevices.FirstOrDefault(device =>
                 !string.IsNullOrWhiteSpace(previouslySelectedSelectionKey)
-                && string.Equals(BuildUsbSelectionKey(device), previouslySelectedSelectionKey, StringComparison.OrdinalIgnoreCase));
+                && string.Equals(BuildUsbRuntimeSelectionKey(device), previouslySelectedSelectionKey, StringComparison.OrdinalIgnoreCase));
 
             SelectedUsbDevice = hadPreviousSelection ? restoredSelection : null;
 
@@ -3706,7 +3730,7 @@ public partial class MainViewModel : ViewModelBase
 
         for (var i = 0; i < current.Count; i++)
         {
-            if (!string.Equals(BuildUsbSelectionKey(current[i]), BuildUsbSelectionKey(next[i]), StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(BuildUsbRuntimeSelectionKey(current[i]), BuildUsbRuntimeSelectionKey(next[i]), StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -3725,7 +3749,7 @@ public partial class MainViewModel : ViewModelBase
         var currentCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var device in current)
         {
-            var key = BuildUsbSelectionKey(device);
+            var key = BuildUsbRuntimeSelectionKey(device);
             if (!currentCounts.TryAdd(key, 1))
             {
                 currentCounts[key]++;
@@ -3734,7 +3758,7 @@ public partial class MainViewModel : ViewModelBase
 
         foreach (var device in next)
         {
-            var key = BuildUsbSelectionKey(device);
+            var key = BuildUsbRuntimeSelectionKey(device);
             if (!currentCounts.TryGetValue(key, out var count) || count <= 0)
             {
                 return false;
@@ -3808,6 +3832,28 @@ public partial class MainViewModel : ViewModelBase
                || details.Contains("usbipd-win", StringComparison.OrdinalIgnoreCase)
                || details.Contains("usbipd.exe", StringComparison.OrdinalIgnoreCase)
                || details.Contains("winget", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsTransientUsbInventoryFailure(string? details)
+    {
+        if (string.IsNullOrWhiteSpace(details))
+        {
+            return false;
+        }
+
+        return details.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("timed out", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("temporarily unavailable", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("resource busy", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("no buffer space", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("queue full", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("forcibly closed", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("connection reset", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("connection aborted", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("vom remotehost geschlossen", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("verbindungsversuch", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("aktiv verweigert", StringComparison.OrdinalIgnoreCase)
+               || details.Contains("actively refused", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string BuildUsbDeviceIdentityKey(UsbIpDeviceInfo device)
@@ -6412,6 +6458,26 @@ public partial class MainViewModel : ViewModelBase
             .ToList();
     }
 
+    public IReadOnlyList<UsbDeviceShareStateEntry> GetUsbDeviceShareStateSnapshot()
+    {
+        return UsbDevices
+            .Where(device => device is not null
+                             && !string.IsNullOrWhiteSpace(device.BusId)
+                             && (device.IsShared
+                                 || device.IsAttached
+                                 || !string.IsNullOrWhiteSpace(device.PersistedGuid)))
+            .Select(device => new UsbDeviceShareStateEntry
+            {
+                BusId = (device.BusId ?? string.Empty).Trim(),
+                PersistedGuid = (device.PersistedGuid ?? string.Empty).Trim()
+            })
+            .Where(entry => !string.IsNullOrWhiteSpace(entry.BusId))
+            .GroupBy(entry => entry.BusId, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .OrderBy(entry => entry.BusId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     public bool TryUpdateSelectedUsbMetadata(string? customName, string? customComment, out string message)
     {
         if (SelectedUsbDevice is null)
@@ -6814,7 +6880,8 @@ public partial class MainViewModel : ViewModelBase
         var key = selectionKey.Trim();
 
         var target = UsbDevices.FirstOrDefault(device =>
-            string.Equals(BuildUsbSelectionKey(device), key, StringComparison.OrdinalIgnoreCase));
+            string.Equals(BuildUsbRuntimeSelectionKey(device), key, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(BuildUsbSelectionKey(device), key, StringComparison.OrdinalIgnoreCase));
 
         if (target is not null)
         {
@@ -6855,6 +6922,38 @@ public partial class MainViewModel : ViewModelBase
         }
 
         return "description:" + (device.Description?.Trim() ?? string.Empty);
+    }
+
+    private static string BuildUsbRuntimeSelectionKey(UsbIpDeviceInfo device)
+    {
+        var busId = (device.BusId ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(busId))
+        {
+            return "busid:" + busId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(device.PersistedGuid))
+        {
+            return "guid:" + device.PersistedGuid.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(device.InstanceId))
+        {
+            return "instance:" + device.InstanceId.Trim();
+        }
+
+        var hardwareId = GetUsbHardwareIdentityCandidate(device);
+        if (!string.IsNullOrWhiteSpace(hardwareId))
+        {
+            return "hardware:" + hardwareId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(device.Description))
+        {
+            return "description:" + device.Description.Trim();
+        }
+
+        return string.Empty;
     }
 
     private static string NormalizeUsbHardwareId(string? hardwareId)

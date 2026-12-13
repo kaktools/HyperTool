@@ -52,7 +52,7 @@ public sealed class UsbIpDeviceInfo
 
             if (!IsConnected && IsShared)
             {
-                return "Persisted";
+                return "Shared";
             }
 
             if (IsAttached)

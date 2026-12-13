@@ -277,6 +277,9 @@ internal sealed class GuestMainWindow : Window
     private GuestConfig _config;
     private IReadOnlyList<UsbIpDeviceInfo> _usbDevices = [];
     private string _lastUsbSelectionKey = string.Empty;
+    private string _lastUsbRenderKey = string.Empty;
+    private string _lastUsbRenderMode = string.Empty;
+    private DataTemplate? _usbDeviceTemplate;
     private bool _suppressThemeEvents;
     private bool _isThemeRestartInProgress;
     private bool _isThemeToggleHandlerAttached;
@@ -755,33 +758,58 @@ internal sealed class GuestMainWindow : Window
 
         _usbDevices = devices;
 
+        var renderMode = !_isUsbClientAvailable
+            ? "client-missing"
+            : (devices.Count == 0 ? "empty" : "list");
+        var renderKey = BuildUsbRenderKey(devices, renderMode);
+        var shouldRebindListView = !string.Equals(_lastUsbRenderMode, renderMode, StringComparison.Ordinal)
+                                 || !string.Equals(_lastUsbRenderKey, renderKey, StringComparison.Ordinal);
+
         if (!_isUsbClientAvailable)
         {
-            _usbListView.ItemTemplate = null;
-            _usbListView.ItemsSource = new[]
+            if (shouldRebindListView)
             {
-                "USB/IP-Client nicht installiert. USB-Funktionen sind deaktiviert."
-            };
+                _usbListView.ItemTemplate = null;
+                _usbListView.ItemsSource = new[]
+                {
+                    "USB/IP-Client nicht installiert. USB-Funktionen sind deaktiviert."
+                };
+            }
+
             _usbListView.SelectedIndex = -1;
             _lastUsbSelectionKey = string.Empty;
+            _lastUsbRenderMode = renderMode;
+            _lastUsbRenderKey = renderKey;
             return;
         }
 
         if (devices.Count == 0)
         {
-            _usbListView.ItemTemplate = null;
-            _usbListView.ItemsSource = new[]
+            if (shouldRebindListView)
             {
-                "Aktuell keine Geräte zum Connecten vorhanden."
-            };
+                _usbListView.ItemTemplate = null;
+                _usbListView.ItemsSource = new[]
+                {
+                    "Aktuell keine Geräte zum Connecten vorhanden."
+                };
+            }
+
             _usbListView.SelectedIndex = -1;
             _lastUsbSelectionKey = string.Empty;
+            _lastUsbRenderMode = renderMode;
+            _lastUsbRenderKey = renderKey;
             UpdateAutoConnectToggleFromSelection();
             return;
         }
 
-        _usbListView.ItemTemplate = CreateUsbDeviceTemplate();
-        _usbListView.ItemsSource = devices;
+        if (shouldRebindListView)
+        {
+            _usbDeviceTemplate ??= CreateUsbDeviceTemplate();
+            _usbListView.ItemTemplate = _usbDeviceTemplate;
+            _usbListView.ItemsSource = devices;
+            _lastUsbRenderMode = renderMode;
+            _lastUsbRenderKey = renderKey;
+        }
 
         if (!string.IsNullOrWhiteSpace(selectedKeyBeforeRefresh))
         {
@@ -803,6 +831,32 @@ internal sealed class GuestMainWindow : Window
         }
 
         UpdateAutoConnectToggleFromSelection();
+    }
+
+    private static string BuildUsbRenderKey(IReadOnlyList<UsbIpDeviceInfo> devices, string renderMode)
+    {
+        if (!string.Equals(renderMode, "list", StringComparison.Ordinal))
+        {
+            return renderMode;
+        }
+
+        return string.Join("|", devices.Select(device => string.Join(";", new[]
+        {
+            (device.BusId ?? string.Empty).Trim(),
+            device.IsAttachedByOtherGuest ? "1" : "0",
+            device.IsGuestConnectionBlocked ? "1" : "0",
+            device.IsAttachedInCurrentGuest ? "1" : "0",
+            device.IsAttached ? "1" : "0",
+            device.IsConnected ? "1" : "0",
+            device.IsShared ? "1" : "0",
+            device.StateText ?? string.Empty,
+            (device.Description ?? string.Empty).Trim(),
+            (device.CustomName ?? string.Empty).Trim(),
+            (device.CustomComment ?? string.Empty).Trim(),
+            (device.ClientIpAddress ?? string.Empty).Trim(),
+            (device.AttachedGuestComputerName ?? string.Empty).Trim(),
+            (device.PersistedGuid ?? string.Empty).Trim()
+        })));
     }
 
     private static string BuildUsbSelectionKey(UsbIpDeviceInfo? device)

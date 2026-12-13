@@ -4633,6 +4633,7 @@ public sealed partial class App : Application
                 },
                 usbMetadataProvider: () => _mainViewModel?.GetUsbDeviceMetadataSnapshot() ?? [],
                 usbDescriptionProvider: () => _mainViewModel?.GetUsbDeviceDescriptionSnapshot() ?? [],
+                usbShareStateProvider: () => _mainViewModel?.GetUsbDeviceShareStateSnapshot() ?? [],
                 usbShareCommandHandler: async (request, cancellationToken) =>
                 {
                     if (_mainViewModel is null)
@@ -4719,6 +4720,7 @@ public sealed partial class App : Application
                 },
                 usbMetadataProvider: () => _mainViewModel?.GetUsbDeviceMetadataSnapshot() ?? [],
                 usbDescriptionProvider: () => _mainViewModel?.GetUsbDeviceDescriptionSnapshot() ?? [],
+                usbShareStateProvider: () => _mainViewModel?.GetUsbDeviceShareStateSnapshot() ?? [],
                 usbShareCommandHandler: async (request, cancellationToken) =>
                 {
                     if (_mainViewModel is null)

@@ -18,6 +18,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
     private readonly Func<HostFeatureAvailability>? _featureAvailabilityProvider;
     private readonly Func<IReadOnlyList<UsbDeviceMetadataEntry>>? _usbMetadataProvider;
     private readonly Func<IReadOnlyList<UsbDeviceHostDescriptionEntry>>? _usbDescriptionProvider;
+    private readonly Func<IReadOnlyList<UsbDeviceShareStateEntry>>? _usbShareStateProvider;
     private readonly Func<HostUsbShareCommandRequest, CancellationToken, Task<HostUsbShareCommandResult>>? _usbShareCommandHandler;
     private readonly Func<GuestVmNetworkOverviewRequest, CancellationToken, Task<GuestVmNetworkOverviewResult>>? _guestVmNetworkOverviewHandler;
     private readonly Func<GuestVmNetworkSwitchCommandRequest, CancellationToken, Task<GuestVmNetworkSwitchCommandResult>>? _guestVmNetworkSwitchHandler;
@@ -25,6 +26,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
     private HostFeatureAvailability _lastFeatureAvailability = new();
     private List<UsbDeviceMetadataEntry> _lastUsbMetadataSnapshot = [];
     private List<UsbDeviceHostDescriptionEntry> _lastUsbDescriptionSnapshot = [];
+    private List<UsbDeviceShareStateEntry> _lastUsbShareStateSnapshot = [];
     private readonly SemaphoreSlim _clientHandlerGate = new(MaxConcurrentClients, MaxConcurrentClients);
     private Socket? _listener;
     private CancellationTokenSource? _cts;
@@ -40,6 +42,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
         Func<HostFeatureAvailability>? featureAvailabilityProvider = null,
         Func<IReadOnlyList<UsbDeviceMetadataEntry>>? usbMetadataProvider = null,
         Func<IReadOnlyList<UsbDeviceHostDescriptionEntry>>? usbDescriptionProvider = null,
+        Func<IReadOnlyList<UsbDeviceShareStateEntry>>? usbShareStateProvider = null,
         Func<HostUsbShareCommandRequest, CancellationToken, Task<HostUsbShareCommandResult>>? usbShareCommandHandler = null,
         Func<GuestVmNetworkOverviewRequest, CancellationToken, Task<GuestVmNetworkOverviewResult>>? guestVmNetworkOverviewHandler = null,
         Func<GuestVmNetworkSwitchCommandRequest, CancellationToken, Task<GuestVmNetworkSwitchCommandResult>>? guestVmNetworkSwitchHandler = null)
@@ -48,6 +51,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
         _featureAvailabilityProvider = featureAvailabilityProvider;
         _usbMetadataProvider = usbMetadataProvider;
         _usbDescriptionProvider = usbDescriptionProvider;
+        _usbShareStateProvider = usbShareStateProvider;
         _usbShareCommandHandler = usbShareCommandHandler;
         _guestVmNetworkOverviewHandler = guestVmNetworkOverviewHandler;
         _guestVmNetworkSwitchHandler = guestVmNetworkSwitchHandler;
@@ -673,6 +677,28 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
             }
         }
 
+        IReadOnlyList<UsbDeviceShareStateEntry> usbShareStates;
+        try
+        {
+            usbShareStates = _usbShareStateProvider?.Invoke() ?? [];
+            lock (_snapshotSync)
+            {
+                _lastUsbShareStateSnapshot = usbShareStates
+                    .Where(entry => entry is not null)
+                    .Select(CloneShareStateEntry)
+                    .ToList();
+            }
+        }
+        catch
+        {
+            lock (_snapshotSync)
+            {
+                usbShareStates = _lastUsbShareStateSnapshot
+                    .Select(CloneShareStateEntry)
+                    .ToList();
+            }
+        }
+
         featureAvailability.UsbDeviceMetadata = usbMetadata
             .Where(entry => entry is not null)
             .Select(entry => new UsbDeviceMetadataEntry
@@ -712,6 +738,19 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
             .Where(entry => !string.IsNullOrWhiteSpace(entry.BusId))
             .ToList();
 
+        featureAvailability.UsbDeviceShares = usbShareStates
+            .Where(entry => entry is not null)
+            .Select(entry => new UsbDeviceShareStateEntry
+            {
+                BusId = (entry.BusId ?? string.Empty).Trim(),
+                PersistedGuid = (entry.PersistedGuid ?? string.Empty).Trim()
+            })
+            .Where(entry => !string.IsNullOrWhiteSpace(entry.BusId))
+            .GroupBy(entry => entry.BusId, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .OrderBy(entry => entry.BusId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         return JsonSerializer.Serialize(new
         {
             hostName = Environment.MachineName,
@@ -722,7 +761,8 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
                 sharedFoldersEnabled = featureAvailability.SharedFoldersEnabled,
                 usbDeviceMetadata = featureAvailability.UsbDeviceMetadata,
                 usbDeviceDescriptions = featureAvailability.UsbDeviceDescriptions,
-                usbDeviceAttachments = featureAvailability.UsbDeviceAttachments
+                usbDeviceAttachments = featureAvailability.UsbDeviceAttachments,
+                usbDeviceShares = featureAvailability.UsbDeviceShares
             },
             timestampUtc = DateTime.UtcNow
         }, SerializerOptions);
@@ -765,6 +805,10 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
                     GuestVmName = (entry.GuestVmName ?? string.Empty).Trim(),
                     ClientIpAddress = (entry.ClientIpAddress ?? string.Empty).Trim()
                 })
+                .ToList(),
+            UsbDeviceShares = (source.UsbDeviceShares ?? [])
+                .Where(entry => entry is not null)
+                .Select(CloneShareStateEntry)
                 .ToList()
         };
     }
@@ -786,6 +830,15 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
         {
             DeviceKey = (source.DeviceKey ?? string.Empty).Trim(),
             Description = (source.Description ?? string.Empty).Trim()
+        };
+    }
+
+    private static UsbDeviceShareStateEntry CloneShareStateEntry(UsbDeviceShareStateEntry source)
+    {
+        return new UsbDeviceShareStateEntry
+        {
+            BusId = (source.BusId ?? string.Empty).Trim(),
+            PersistedGuid = (source.PersistedGuid ?? string.Empty).Trim()
         };
     }
 

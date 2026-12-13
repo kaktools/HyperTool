@@ -83,6 +83,7 @@ public sealed partial class App : Application
     private const string GuestWindowTitle = "HyperTool Guest";
     private const string GuestHeadline = "HyperTool Guest";
     private const string GuestIconUri = "ms-appx:///Assets/HyperTool.Guest.Icon.Transparent.png";
+    private const string HostSharedStateHintPersistedGuidPrefix = "host-share-hint:";
     private static readonly TimeSpan TrayGuestNetworkCacheTtl = TimeSpan.FromSeconds(90);
     private static readonly TimeSpan TrayGuestNetworkCacheFileMaxAge = TimeSpan.FromHours(12);
 
@@ -167,6 +168,7 @@ public sealed partial class App : Application
     private readonly ConcurrentDictionary<string, UsbDeviceMetadataEntry> _hostUsbMetadataByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _hostUsbDescriptionsByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, UsbDeviceAttachmentEntry> _hostUsbAttachmentsByBusId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _hostUsbSharedPersistedGuidByBusId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _usbAutoConnectBackoffUntilUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _usbAutoConnectCooldownAfterDisconnectUntilUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _usbHeartbeatLastSentByBusId = new(StringComparer.OrdinalIgnoreCase);
@@ -3681,8 +3683,8 @@ public sealed partial class App : Application
             reason: RefreshReason.Manual,
             emitLogs: true,
             bypassRateLimit: false,
-            forceHostIdentityRefresh: false,
-            trigger: "manual-refresh-default");
+            forceHostIdentityRefresh: true,
+            trigger: "manual-refresh-default-force-host-identity");
     }
 
     private async Task<IReadOnlyList<UsbIpDeviceInfo>> RefreshUsbDevicesAsync(bool emitLogs)
@@ -4072,8 +4074,7 @@ public sealed partial class App : Application
         var stopwatch = Stopwatch.StartNew();
         var hostResolution = ResolveUsbHostAddressDiagnostics();
         var nonDestructiveCatalogRefresh = reason == RefreshReason.PushNotification;
-        var startupCatalogFastPath = string.Equals(trigger, "startup-initial-usb-list", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(trigger, "push-subscriber-connected", StringComparison.OrdinalIgnoreCase);
+        var startupCatalogFastPath = string.Equals(trigger, "startup-initial-usb-list", StringComparison.OrdinalIgnoreCase);
 
         if (emitLogs)
         {
@@ -4281,8 +4282,7 @@ public sealed partial class App : Application
 
             list = FilterBlockedUsbDevices(list);
 
-            var skipTransientRemoteGapHold = reason == RefreshReason.PushNotification
-                || string.Equals(trigger, "push-subscriber-connected", StringComparison.OrdinalIgnoreCase);
+            var skipTransientRemoteGapHold = reason == RefreshReason.PushNotification;
 
             var transientRemoteListGap = useRemoteHostList
                 && previouslyAttachedBusIds.Count > 0
@@ -4405,7 +4405,7 @@ public sealed partial class App : Application
                 if (startupCatalogFastPath)
                 {
                     SafeFireAndForget.Run(
-                        TryRefreshHostIdentityAfterUsbRefreshAsync(CancellationToken.None),
+                        TryRefreshHostIdentityAfterUsbRefreshAsync(CancellationToken.None, forceRefresh: true),
                         operation: "usb-hostidentity-post-startup-refresh");
                 }
                 else if (forceHostIdentityRefresh)
@@ -4421,7 +4421,7 @@ public sealed partial class App : Application
                 }
                 else
                 {
-                    await TryRefreshHostIdentityAfterUsbRefreshAsync(CancellationToken.None);
+                    await TryRefreshHostIdentityAfterUsbRefreshAsync(CancellationToken.None, forceRefresh: false);
                 }
             }
 
@@ -4912,6 +4912,7 @@ public sealed partial class App : Application
         }
 
         var shouldRequestHostShare = useHyperVSocket && (beforeDevice is null || !beforeDevice.IsShared);
+        var hostShareRequestedInThisConnect = false;
         if (shouldRequestHostShare)
         {
             try
@@ -4929,6 +4930,7 @@ public sealed partial class App : Application
 
         if (shouldRequestHostShare)
         {
+            hostShareRequestedInThisConnect = true;
             var sourceVmIdForShareRequest = ResolveSourceVmIdForHostCommands();
             var shareRequest = new HostUsbShareCommandRequest
             {
@@ -4998,6 +5000,14 @@ public sealed partial class App : Application
             catch
             {
             }
+
+            try
+            {
+                await RefreshUsbDevicesAsync(reason: RefreshReason.Connect, emitLogs: false, bypassRateLimit: true, forceHostIdentityRefresh: true, trigger: "connect-after-share-propagation");
+            }
+            catch
+            {
+            }
         }
 
         try
@@ -5042,6 +5052,50 @@ public sealed partial class App : Application
                         : "hyperv"
                 });
                 return 1;
+            }
+
+            if (hostShareRequestedInThisConnect && ShouldRetryAttachAfterHostShare(ex))
+            {
+                try
+                {
+                    await WaitForUsbSharedOnHostTransportAsync(busId, hostResolution.ResolvedIpv4, connectToken);
+                    await Task.Delay(380, connectToken);
+                    await _usbService.AttachToHostAsync(busId, hostResolution.ResolvedIpv4, connectToken);
+
+                    _selectedUsbBusId = busId;
+                    MarkUsbAttachSuccess(busId);
+                    _usbAlreadyExportedNotAttachedStateByBusId.Remove(busId);
+                    _usbPotentialLocalDetachStateByBusId.Remove(busId);
+                    ApplyUsbTransportResolution(hostResolution);
+
+                    GuestLogger.Info("usb.connect.success", "USB Host-Attach erfolgreich (Share-Propagation-Retry).", new
+                    {
+                        operationId,
+                        busId,
+                        elapsedMs = stopwatch.ElapsedMilliseconds,
+                        hostAddress = hostResolution.ResolvedIpv4,
+                        hostSource = hostResolution.Source,
+                        transportPath = string.Equals(hostResolution.Source, "hyperv-socket", StringComparison.OrdinalIgnoreCase)
+                            ? "hyperv"
+                            : "hyperv",
+                        recovery = "share-propagation-retry"
+                    });
+
+                    await TrySendUsbConnectionEventAckAsync(busId, "usb-connected", CancellationToken.None);
+                    return 0;
+                }
+                catch (Exception retryAfterShareEx)
+                {
+                    GuestLogger.Warn("usb.connect.share_propagation_retry.failed", retryAfterShareEx.Message, new
+                    {
+                        operationId,
+                        busId,
+                        elapsedMs = stopwatch.ElapsedMilliseconds,
+                        hostAddress = hostResolution.ResolvedIpv4,
+                        hostSource = hostResolution.Source,
+                        exceptionType = retryAfterShareEx.GetType().FullName
+                    });
+                }
             }
 
             if (ShouldMarkUsbClientUnavailableFromException(ex))
@@ -5433,7 +5487,7 @@ public sealed partial class App : Application
             return;
         }
 
-        var delaysMs = new[] { 150, 320, 550 };
+        var delaysMs = new[] { 180, 320, 520, 800, 1150 };
         foreach (var delayMs in delaysMs)
         {
             await Task.Delay(delayMs, cancellationToken);
@@ -5442,6 +5496,24 @@ public sealed partial class App : Application
                 return;
             }
         }
+    }
+
+    private static bool ShouldRetryAttachAfterHostShare(Exception exception)
+    {
+        var message = exception.Message ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return true;
+        }
+
+        return ShouldRetryUsbAttach(exception)
+               || IsUsbAlreadyExportedError(exception)
+               || message.Contains("not found", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("device not available", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("no exported device", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("failed to import", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("connection reset", StringComparison.OrdinalIgnoreCase)
+               || message.Contains("forcibly closed", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool ShouldRetryUsbAttach(Exception exception)
@@ -5973,7 +6045,7 @@ public sealed partial class App : Application
         }
     }
 
-    private async Task TryRefreshHostIdentityAfterUsbRefreshAsync(CancellationToken cancellationToken)
+    private async Task TryRefreshHostIdentityAfterUsbRefreshAsync(CancellationToken cancellationToken, bool forceRefresh)
     {
         var now = DateTimeOffset.UtcNow;
         if ((now - _lastHostIdentityBackgroundAttemptUtc) < HostIdentityRefreshAfterUsbRefreshInterval)
@@ -5982,7 +6054,21 @@ public sealed partial class App : Application
         }
 
         _lastHostIdentityBackgroundAttemptUtc = now;
-        var identity = await FetchHostIdentityViaHyperVSocketAsync(cancellationToken);
+        var identity = await FetchHostIdentityViaHyperVSocketAsync(cancellationToken, forceRefresh: forceRefresh);
+        if (identity is null && forceRefresh)
+        {
+            try
+            {
+                await Task.Delay(700, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            identity = await FetchHostIdentityViaHyperVSocketAsync(cancellationToken, forceRefresh: true);
+        }
+
         if (identity is null)
         {
             return;
@@ -6960,7 +7046,7 @@ public sealed partial class App : Application
                 reason: RefreshReason.Manual,
                 emitLogs: false,
                 bypassRateLimit: true,
-                forceHostIdentityRefresh: false,
+                forceHostIdentityRefresh: true,
                 trigger: "push-subscriber-connected"),
             operation: "usb-refresh-on-push-subscriber-connected");
     }
@@ -7934,6 +8020,7 @@ public sealed partial class App : Application
         _hostUsbMetadataByKey.Clear();
         _hostUsbDescriptionsByKey.Clear();
         _hostUsbAttachmentsByBusId.Clear();
+        _hostUsbSharedPersistedGuidByBusId.Clear();
         foreach (var entry in identity.Features?.UsbDeviceMetadata ?? [])
         {
             if (entry is null)
@@ -8003,6 +8090,22 @@ public sealed partial class App : Application
             };
         }
 
+        foreach (var entry in identity.Features?.UsbDeviceShares ?? [])
+        {
+            if (entry is null)
+            {
+                continue;
+            }
+
+            var busId = (entry.BusId ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(busId))
+            {
+                continue;
+            }
+
+            _hostUsbSharedPersistedGuidByBusId[busId] = (entry.PersistedGuid ?? string.Empty).Trim();
+        }
+
         var usbVisualChanged = false;
         foreach (var usb in _usbDevices)
         {
@@ -8066,7 +8169,8 @@ public sealed partial class App : Application
             sharedFoldersEnabled = _config.SharedFolders.HostFeatureEnabled,
             usbMetadataCount = _hostUsbMetadataByKey.Count,
             usbDescriptionCount = _hostUsbDescriptionsByKey.Count,
-            usbAttachmentCount = _hostUsbAttachmentsByBusId.Count
+            usbAttachmentCount = _hostUsbAttachmentsByBusId.Count,
+            usbShareCount = _hostUsbSharedPersistedGuidByBusId.Count
         });
     }
 
@@ -8584,6 +8688,15 @@ public sealed partial class App : Application
             }
         }
 
+        foreach (var key in _hostUsbSharedPersistedGuidByBusId.Keys)
+        {
+            var busId = (key ?? string.Empty).Trim();
+            if (!string.IsNullOrWhiteSpace(busId))
+            {
+                hostIdentityBusIds.Add(busId);
+            }
+        }
+
         // Host identity descriptions include a runtime busid alias for all currently
         // known host USB devices. This lets the guest show non-shared devices even
         // when usbip remote list currently returns only shared/exported entries.
@@ -8678,6 +8791,8 @@ public sealed partial class App : Application
             return;
         }
 
+        ApplyHostUsbSharedStateHint(device);
+
         foreach (var lookupKey in BuildUsbIdentityAliasKeys(device))
         {
             if (_hostUsbDescriptionsByKey.TryGetValue(lookupKey, out var hostDescription)
@@ -8714,6 +8829,41 @@ public sealed partial class App : Application
         device.IsGuestConnectionBlocked = metadata.BlockInGuest;
 
         ApplyHostUsbAttachmentHint(device);
+    }
+
+    private void ApplyHostUsbSharedStateHint(UsbIpDeviceInfo device)
+    {
+        var busId = (device.BusId ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(busId))
+        {
+            return;
+        }
+
+        if (_hostUsbSharedPersistedGuidByBusId.TryGetValue(busId, out var persistedGuidHint))
+        {
+            var normalizedHint = string.IsNullOrWhiteSpace(persistedGuidHint)
+                ? HostSharedStateHintPersistedGuidPrefix + busId
+                : persistedGuidHint.Trim();
+
+            if (string.IsNullOrWhiteSpace(device.PersistedGuid)
+                || IsHostSharedStateHintPersistedGuid(device.PersistedGuid))
+            {
+                device.PersistedGuid = normalizedHint;
+            }
+
+            return;
+        }
+
+        if (IsHostSharedStateHintPersistedGuid(device.PersistedGuid))
+        {
+            device.PersistedGuid = string.Empty;
+        }
+    }
+
+    private static bool IsHostSharedStateHintPersistedGuid(string? persistedGuid)
+    {
+        var normalized = (persistedGuid ?? string.Empty).Trim();
+        return normalized.StartsWith(HostSharedStateHintPersistedGuidPrefix, StringComparison.OrdinalIgnoreCase);
     }
 
     private void ApplyHostUsbAttachmentHint(UsbIpDeviceInfo device)
