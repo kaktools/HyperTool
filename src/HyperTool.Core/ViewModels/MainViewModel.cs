@@ -6394,13 +6394,16 @@ public partial class MainViewModel : ViewModelBase
                     ? vmId
                     : string.Empty;
                 var guestVmName = ResolveVmNameByVmId(sourceVmId);
+                var guestVmDisplay = !string.IsNullOrWhiteSpace(guestVmName)
+                    ? guestVmName
+                    : sourceVmId;
 
                 return new UsbDeviceAttachmentEntry
                 {
                     BusId = (device.BusId ?? string.Empty).Trim(),
                     GuestComputerName = (device.AttachedGuestComputerName ?? string.Empty).Trim(),
                     SourceVmId = sourceVmId,
-                    GuestVmName = guestVmName,
+                    GuestVmName = guestVmDisplay,
                     ClientIpAddress = (device.ClientIpAddress ?? string.Empty).Trim()
                 };
             })

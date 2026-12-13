@@ -7117,7 +7117,7 @@ public sealed partial class App : Application
         // Do not re-add stale identity-only bus IDs here; those are reconciled by refresh.
         var nextDevices = hostDevices
             .Where(device => device is not null)
-            .Select(CloneUsbDevice)
+            .Select(NormalizeHostPushDeviceForGuestCatalog)
             .Where(device => device is not null && !string.IsNullOrWhiteSpace(device.BusId))
             .ToList();
 
@@ -7179,6 +7179,22 @@ public sealed partial class App : Application
         target.AttachedGuestComputerName = localAttachedDevice.AttachedGuestComputerName;
         target.IsAttachedByOtherGuest = false;
         target.IsAttachedInCurrentGuest = true;
+    }
+
+    private static UsbIpDeviceInfo NormalizeHostPushDeviceForGuestCatalog(UsbIpDeviceInfo source)
+    {
+        var normalized = CloneUsbDevice(source);
+
+        // Host push snapshots can carry host-local connection state (InstanceId/ClientIpAddress).
+        // For guest rendering we keep only catalog/share identity and recompute attachment via guest-local
+        // state plus host attachment hints.
+        normalized.InstanceId = string.Empty;
+        normalized.ClientIpAddress = string.Empty;
+        normalized.AttachedGuestComputerName = string.Empty;
+        normalized.IsAttachedByOtherGuest = false;
+        normalized.IsAttachedInCurrentGuest = false;
+
+        return normalized;
     }
 
     private bool ShouldProcessUsbPushEventId(string? eventId, DateTimeOffset now)
@@ -8725,22 +8741,29 @@ public sealed partial class App : Application
             return;
         }
 
+        var attachmentSourceVmId = (attachment.SourceVmId ?? string.Empty).Trim();
         var attachedGuest = !string.IsNullOrWhiteSpace(attachment.GuestVmName)
             ? attachment.GuestVmName.Trim()
-            : (attachment.GuestComputerName ?? string.Empty).Trim();
+            : (!string.IsNullOrWhiteSpace((attachment.GuestComputerName ?? string.Empty).Trim())
+                ? (attachment.GuestComputerName ?? string.Empty).Trim()
+                : attachmentSourceVmId);
 
         var currentGuestName = (Environment.MachineName ?? string.Empty).Trim();
+        var currentSourceVmId = (ResolveSourceVmIdForHostCommands() ?? string.Empty).Trim();
         var attachmentGuestComputerName = (attachment.GuestComputerName ?? string.Empty).Trim();
         var attachmentGuestVmName = (attachment.GuestVmName ?? string.Empty).Trim();
-        var hintTargetsCurrentGuest = !string.IsNullOrWhiteSpace(currentGuestName)
-            && (
-                string.Equals(attachmentGuestComputerName, currentGuestName, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(attachmentGuestVmName, currentGuestName, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(attachedGuest, currentGuestName, StringComparison.OrdinalIgnoreCase)
-            );
+        var hintTargetsCurrentGuest = !string.IsNullOrWhiteSpace(currentSourceVmId)
+            && !string.IsNullOrWhiteSpace(attachmentSourceVmId)
+                ? string.Equals(attachmentSourceVmId, currentSourceVmId, StringComparison.OrdinalIgnoreCase)
+                : (!string.IsNullOrWhiteSpace(currentGuestName)
+                    && (
+                        string.Equals(attachmentGuestComputerName, currentGuestName, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(attachmentGuestVmName, currentGuestName, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(attachedGuest, currentGuestName, StringComparison.OrdinalIgnoreCase)
+                    ));
 
         var hasRemoteAttachmentHint = !string.IsNullOrWhiteSpace(attachedGuest)
-            || !string.IsNullOrWhiteSpace((attachment.SourceVmId ?? string.Empty).Trim())
+            || !string.IsNullOrWhiteSpace(attachmentSourceVmId)
             || !string.IsNullOrWhiteSpace((attachment.ClientIpAddress ?? string.Empty).Trim());
 
         if (hasLocalPortAttachment)
