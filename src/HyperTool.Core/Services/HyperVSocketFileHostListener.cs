@@ -55,7 +55,8 @@ public sealed class HyperVSocketFileHostListener : IDisposable
 
         _listener = listener;
         _cts = new CancellationTokenSource();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var lifetime = _cts.Token;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(lifetime));
         IsRunning = true;
     }
 
@@ -106,6 +107,7 @@ public sealed class HyperVSocketFileHostListener : IDisposable
         {
             await using var stream = new NetworkStream(socket, ownsSocket: true);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 16 * 1024, leaveOpen: true);
+            var messages = new BoundedLineReader(reader, 8 * 1024 * 1024);
             await using var writer = new StreamWriter(stream, Encoding.UTF8, bufferSize: 16 * 1024, leaveOpen: false) { NewLine = "\n" };
 
             while (!cancellationToken.IsCancellationRequested)
@@ -113,7 +115,7 @@ public sealed class HyperVSocketFileHostListener : IDisposable
                 string? line;
                 try
                 {
-                    line = await reader.ReadLineAsync(cancellationToken);
+                    line = await messages.ReadLineAsync(cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -166,7 +168,7 @@ public sealed class HyperVSocketFileHostListener : IDisposable
         }
     }
 
-    private async Task<HostFileServiceResponse> ProcessRequestAsync(HostFileServiceRequest request, CancellationToken cancellationToken)
+    internal async Task<HostFileServiceResponse> ProcessRequestAsync(HostFileServiceRequest request, CancellationToken cancellationToken)
     {
         var op = (request.Operation ?? string.Empty).Trim().ToLowerInvariant();
         return op switch
@@ -347,6 +349,9 @@ public sealed class HyperVSocketFileHostListener : IDisposable
             return resolve.Error;
         }
 
+        if (request.DataBase64?.Length > 4 * ((4 * 1024 * 1024 + 2) / 3))
+            return CreateErrorResponse(request.RequestId, "invalid-request", "Schreibblock zu groß.");
+
         var payload = string.IsNullOrWhiteSpace(request.DataBase64)
             ? []
             : Convert.FromBase64String(request.DataBase64);
@@ -501,31 +506,19 @@ public sealed class HyperVSocketFileHostListener : IDisposable
 
         if (File.Exists(source.PhysicalPath))
         {
-            if (File.Exists(target.PhysicalPath))
-            {
-                if (!request.Overwrite)
-                {
-                    return CreateErrorResponse(request.RequestId, "already-exists", "Ziel existiert bereits.");
-                }
+            if (!request.Overwrite && File.Exists(target.PhysicalPath))
+                return CreateErrorResponse(request.RequestId, "already-exists", "Ziel existiert bereits.");
 
-                File.Delete(target.PhysicalPath);
-            }
-
-            File.Move(source.PhysicalPath, target.PhysicalPath);
+            File.Move(source.PhysicalPath, target.PhysicalPath, request.Overwrite);
             return CreateSuccessResponse(request.RequestId);
         }
 
         if (Directory.Exists(source.PhysicalPath))
         {
-            if (Directory.Exists(target.PhysicalPath))
-            {
-                if (!request.Overwrite)
-                {
-                    return CreateErrorResponse(request.RequestId, "already-exists", "Zielverzeichnis existiert bereits.");
-                }
-
-                Directory.Delete(target.PhysicalPath, recursive: true);
-            }
+            // Directory.Move cannot atomically replace a directory. Never delete its contents first.
+            if (Directory.Exists(target.PhysicalPath)
+                && !string.Equals(source.PhysicalPath, target.PhysicalPath, StringComparison.OrdinalIgnoreCase))
+                return CreateErrorResponse(request.RequestId, "already-exists", "Zielverzeichnis existiert bereits.");
 
             Directory.Move(source.PhysicalPath, target.PhysicalPath);
             return CreateSuccessResponse(request.RequestId);
@@ -565,15 +558,20 @@ public sealed class HyperVSocketFileHostListener : IDisposable
             return (false, CreateErrorResponse(request.RequestId, "invalid-path", "Ungültiger relativer Pfad."), share, string.Empty, string.Empty);
         }
 
-        var fullRoot = Path.GetFullPath(rootPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var fullPath = string.IsNullOrWhiteSpace(relativePath)
-            ? fullRoot
-            : Path.GetFullPath(Path.Combine(fullRoot, relativePath));
+        if (requireWrite && relativePath.Length == 0)
+            return (false, CreateErrorResponse(request.RequestId, "invalid-path", "Der Freigabeordner ist geschützt."), share, "", "");
 
-        if (!string.Equals(fullPath, fullRoot, StringComparison.OrdinalIgnoreCase)
-            && !fullPath.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
+        foreach (var segment in relativePath.Split('\\', StringSplitOptions.RemoveEmptyEntries))
         {
-            return (false, CreateErrorResponse(request.RequestId, "invalid-path", "Pfad liegt außerhalb der Freigabe."), share, string.Empty, string.Empty);
+            fullPath = Path.Combine(fullPath, segment);
+            try
+            {
+                if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0)
+                    return (false, CreateErrorResponse(request.RequestId, "invalid-path", "Verknüpfungen innerhalb der Freigabe sind gesperrt."), share, "", "");
+            }
+            catch (FileNotFoundException) { } // New file or directory.
+            catch (DirectoryNotFoundException) { }
         }
 
         return (true, CreateSuccessResponse(request.RequestId), share, relativePath, fullPath);
@@ -581,21 +579,21 @@ public sealed class HyperVSocketFileHostListener : IDisposable
 
     private static string? NormalizeRelativePath(string? value)
     {
-        var normalized = (value ?? string.Empty).Trim().Replace('/', '\\').TrimStart('\\');
-        if (string.IsNullOrWhiteSpace(normalized))
-        {
-            return string.Empty;
-        }
-
-        if (Path.IsPathRooted(normalized))
-        {
+        var normalized = (value ?? "").Replace('/', '\\');
+        if (normalized.StartsWith(@"\\", StringComparison.Ordinal))
             return null;
-        }
 
         var segments = normalized.Split('\\', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Any(segment => segment == "." || segment == ".."))
+        foreach (var segment in segments)
         {
-            return null;
+            if (segment.EndsWith('.') || segment.EndsWith(' ')
+                || segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                return null;
+
+            var stem = segment.Split('.', 2)[0].TrimEnd().ToUpperInvariant();
+            if (stem is "CON" or "AUX" or "NUL" or "PRN" or "CONIN$" or "CONOUT$"
+                || (stem.Length == 4 && (stem[..3] is "COM" or "LPT") && "0123456789¹²³".Contains(stem[3])))
+                return null;
         }
 
         return string.Join(Path.DirectorySeparatorChar, segments);

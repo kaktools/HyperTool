@@ -26,6 +26,7 @@ public sealed class HyperVSocketUsbChangeNotificationHostListener : IDisposable
         public required Socket Socket { get; init; }
     }
 
+    private readonly SemaphoreSlim _broadcastGate = new(1, 1);
     private readonly Guid _serviceId;
     private readonly Func<IReadOnlyList<UsbIpDeviceInfo>>? _usbDeviceSnapshotProvider;
     private readonly ConcurrentDictionary<Guid, SubscriberEntry> _subscribers = new();
@@ -61,7 +62,8 @@ public sealed class HyperVSocketUsbChangeNotificationHostListener : IDisposable
 
         _listener = listener;
         _cts = new CancellationTokenSource();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var lifetime = _cts.Token;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(lifetime));
         IsRunning = true;
     }
 
@@ -76,32 +78,46 @@ public sealed class HyperVSocketUsbChangeNotificationHostListener : IDisposable
             return;
         }
 
-        var payload = BuildUsbShareChangedPayload(_usbDeviceSnapshotProvider?.Invoke() ?? []);
-
-        var toRemove = new List<Guid>();
-
-        foreach (var (id, entry) in _subscribers)
+        await _broadcastGate.WaitAsync(cancellationToken);
+        try
         {
-            try
-            {
-                await entry.Socket.SendAsync(payload, SocketFlags.None, cancellationToken);
-            }
-            catch
-            {
-                toRemove.Add(id);
-            }
+            var recipients = _subscribers.Values.ToArray();
+            var payload = BuildUsbShareChangedPayload(_usbDeviceSnapshotProvider?.Invoke() ?? []);
+            await Task.WhenAll(recipients.Select(entry => SendOrCloseAsync(entry, payload, cancellationToken)));
         }
-
-        foreach (var id in toRemove)
+        finally
         {
-            if (_subscribers.TryRemove(id, out var dead))
-            {
-                try { dead.Socket.Dispose(); } catch { }
-            }
+            _broadcastGate.Release();
         }
     }
 
-    private static byte[] BuildUsbShareChangedPayload(IReadOnlyList<UsbIpDeviceInfo> hostDevices)
+    private async Task SendOrCloseAsync(SubscriberEntry entry, byte[] payload, CancellationToken token)
+    {
+        try
+        {
+            await SendFrameAsync(entry.Socket, payload, token);
+        }
+        catch
+        {
+            // A partial JSON line cannot be reused after a timeout.
+            _subscribers.TryRemove(entry.Id, out _);
+            entry.Socket.Dispose();
+        }
+    }
+
+    internal static async Task SendFrameAsync(Socket socket, ReadOnlyMemory<byte> payload, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(3));
+        while (!payload.IsEmpty)
+        {
+            var sent = await socket.SendAsync(payload, SocketFlags.None, deadline.Token);
+            if (sent == 0) throw new IOException("USB notification socket closed.");
+            payload = payload[sent..];
+        }
+    }
+
+    internal static byte[] BuildUsbShareChangedPayload(IReadOnlyList<UsbIpDeviceInfo> hostDevices)
     {
         var envelope = new UsbChangeNotificationEnvelope
         {
@@ -178,12 +194,19 @@ public sealed class HyperVSocketUsbChangeNotificationHostListener : IDisposable
     private async Task HandleClientAsync(Socket socket, CancellationToken cancellationToken)
     {
         var entry = new SubscriberEntry { Socket = socket };
-        _subscribers[entry.Id] = entry;
-
         try
         {
-            var initialPayload = BuildUsbShareChangedPayload(_usbDeviceSnapshotProvider?.Invoke() ?? []);
-            await socket.SendAsync(initialPayload, SocketFlags.None, cancellationToken);
+            await _broadcastGate.WaitAsync(cancellationToken);
+            try
+            {
+                _subscribers[entry.Id] = entry;
+                var initialPayload = BuildUsbShareChangedPayload(_usbDeviceSnapshotProvider?.Invoke() ?? []);
+                await SendFrameAsync(socket, initialPayload, cancellationToken);
+            }
+            finally
+            {
+                _broadcastGate.Release();
+            }
         }
         catch
         {

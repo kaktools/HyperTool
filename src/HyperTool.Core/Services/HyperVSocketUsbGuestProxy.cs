@@ -36,7 +36,8 @@ public sealed class HyperVSocketUsbGuestProxy : IDisposable
 
         _listener = listener;
         _cts = new CancellationTokenSource();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var lifetime = _cts.Token;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(lifetime));
         IsRunning = true;
     }
 
@@ -110,10 +111,7 @@ public sealed class HyperVSocketUsbGuestProxy : IDisposable
 
         await using var hyperVStream = new NetworkStream(hyperVSocket, ownsSocket: true);
 
-        var toHostTask = guestTcpStream.CopyToAsync(hyperVStream, cancellationToken);
-        var fromHostTask = hyperVStream.CopyToAsync(guestTcpStream, cancellationToken);
-
-        await Task.WhenAll(toHostTask, fromHostTask);
+        await UsbStreamRelay.RunAsync(guestTcpStream, hyperVStream, cancellationToken);
     }
 
     private static async Task ConnectWithRetryAsync(Socket socket, EndPoint endpoint, CancellationToken cancellationToken)

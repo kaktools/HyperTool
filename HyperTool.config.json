@@ -36,6 +36,8 @@
     "autoDetachGracePeriodSeconds": 90,
     "autoDetachRetryDelayMs": 450,
     "unshareOnExit": true,
+    "usbConfigResetMigrationApplied": true,
+    "hardwareIdentityMigrationCompleted": true,
     "autoShareDeviceKeys": []
   },
   "sharedFolders": {

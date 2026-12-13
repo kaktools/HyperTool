@@ -61,7 +61,7 @@ internal sealed class TrayControlCenterWindow : Window
     private SizeInt32 _currentScaledPanelSize;
     private Color _chipBackground = Color.FromArgb(0xFF, 0x2A, 0x39, 0x58);
     private Color _chipBorder = Color.FromArgb(0xFF, 0x5A, 0x7B, 0xAF);
-    private Color _chipForeground = Color.FromArgb(0xFF, 0xE8, 0xF1, 0xFF);
+    private Color _chipForeground = Color.FromArgb(0xFF, 0xE2, 0xF8, 0xF3);
     private Color _chipSelectedBackground = Color.FromArgb(0xFF, 0x55, 0xA9, 0xF2);
     private Color _chipSelectedBorder = Color.FromArgb(0xFF, 0x8F, 0xD0, 0xFF);
     private Color _chipSelectedForeground = Color.FromArgb(0xFF, 0x11, 0x24, 0x38);
@@ -90,7 +90,7 @@ internal sealed class TrayControlCenterWindow : Window
         ExtendsContentIntoTitleBar = false;
         SystemBackdrop = null;
 
-        _windowRoot.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x0F, 0x19, 0x2D));
+        _windowRoot.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x0C, 0x11, 0x1B));
 
         DwmWindowHelper.ApplyRoundedCorners(this);
         BuildLayout();
@@ -112,22 +112,22 @@ internal sealed class TrayControlCenterWindow : Window
         _panelRoot.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
 
         var panelBackground = isDark
-            ? Color.FromArgb(0xF6, 0x0F, 0x19, 0x2D)
-            : Color.FromArgb(0xF8, 0xF7, 0xFB, 0xFF);
+            ? Color.FromArgb(0xFC, 0x0C, 0x11, 0x1B)
+            : Color.FromArgb(0xFC, 0xF0, 0xF4, 0xF8);
         var panelBorder = isDark
-            ? Color.FromArgb(0xFF, 0x38, 0x55, 0x82)
-            : Color.FromArgb(0xFF, 0xAD, 0xC3, 0xE6);
+            ? Color.FromArgb(0xFF, 0x30, 0x41, 0x57)
+            : Color.FromArgb(0xFF, 0xCF, 0xD9, 0xE5);
         var cardBackground = isDark
-            ? Color.FromArgb(0xFF, 0x19, 0x25, 0x41)
+            ? Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E)
             : Color.FromArgb(0xFF, 0xFC, 0xFD, 0xFF);
         var headerGradientStart = isDark
-            ? Color.FromArgb(0xFF, 0x17, 0x24, 0x40)
-            : Color.FromArgb(0xFF, 0xE8, 0xF1, 0xFF);
+            ? Color.FromArgb(0xFF, 0x17, 0x38, 0x37)
+            : Color.FromArgb(0xFF, 0xE2, 0xF8, 0xF3);
         var headerGradientEnd = isDark
-            ? Color.FromArgb(0xFF, 0x10, 0x1B, 0x31)
-            : Color.FromArgb(0xFF, 0xD8, 0xE7, 0xFC);
+            ? Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E)
+            : Color.FromArgb(0xFF, 0xF2, 0xF6, 0xFA);
         var textPrimary = isDark
-            ? Color.FromArgb(0xFF, 0xE8, 0xF1, 0xFF)
+            ? Color.FromArgb(0xFF, 0xE2, 0xF8, 0xF3)
             : Color.FromArgb(0xFF, 0x1A, 0x2C, 0x48);
         var textSecondary = isDark
             ? Color.FromArgb(0xFF, 0xB5, 0xC8, 0xE6)
@@ -139,8 +139,8 @@ internal sealed class TrayControlCenterWindow : Window
             ? Color.FromArgb(0xFF, 0xDE, 0xA2, 0xA8)
             : Color.FromArgb(0xFF, 0xA0, 0x45, 0x51);
         var actionButtonBackground = isDark
-            ? Color.FromArgb(0xFF, 0x2B, 0x3F, 0x66)
-            : Color.FromArgb(0xFF, 0xE7, 0xF1, 0xFF);
+            ? Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D)
+            : Color.FromArgb(0xFF, 0xF2, 0xF6, 0xFA);
         var actionButtonForeground = isDark
             ? Color.FromArgb(0xFF, 0xE9, 0xF2, 0xFF)
             : Color.FromArgb(0xFF, 0x1A, 0x2E, 0x4C);
@@ -164,7 +164,7 @@ internal sealed class TrayControlCenterWindow : Window
             ? Color.FromArgb(0xFF, 0x5A, 0x7B, 0xAF)
             : Color.FromArgb(0xFF, 0x95, 0xB5, 0xE3);
         _chipForeground = isDark
-            ? Color.FromArgb(0xFF, 0xE8, 0xF1, 0xFF)
+            ? Color.FromArgb(0xFF, 0xE2, 0xF8, 0xF3)
             : Color.FromArgb(0xFF, 0x1A, 0x2E, 0x4C);
         _chipSelectedBackground = isDark
             ? Color.FromArgb(0xFF, 0x55, 0xA9, 0xF2)
@@ -612,7 +612,7 @@ internal sealed class TrayControlCenterWindow : Window
         actionsPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         actionsPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        _startButton.Content = "▶  Start VM";
+        _startButton.Content = "▶  Starten";
         _startButton.Style = CreateActionButtonStyle();
         _startButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         _startButton.Click += (_, _) => StartRequested?.Invoke();
@@ -620,7 +620,7 @@ internal sealed class TrayControlCenterWindow : Window
         Grid.SetColumn(_startButton, 0);
         actionsPanel.Children.Add(_startButton);
 
-        _stopButton.Content = "■  Stop VM";
+        _stopButton.Content = "■  Stoppen";
         _stopButton.Style = CreateActionButtonStyle();
         _stopButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         _stopButton.Click += (_, _) => StopRequested?.Invoke();
@@ -628,7 +628,7 @@ internal sealed class TrayControlCenterWindow : Window
         Grid.SetColumn(_stopButton, 1);
         actionsPanel.Children.Add(_stopButton);
 
-        _restartButton.Content = "↻  Restart VM";
+        _restartButton.Content = "↻  Neustart";
         _restartButton.Style = CreateActionButtonStyle();
         _restartButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         _restartButton.Click += (_, _) => RestartRequested?.Invoke();
@@ -636,7 +636,7 @@ internal sealed class TrayControlCenterWindow : Window
         Grid.SetColumn(_restartButton, 0);
         actionsPanel.Children.Add(_restartButton);
 
-        _consoleButton.Content = "🖥  Open Console";
+        _consoleButton.Content = "Konsole";
         _consoleButton.Style = CreateActionButtonStyle();
         _consoleButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         _consoleButton.Click += (_, _) => OpenConsoleRequested?.Invoke();
@@ -644,7 +644,7 @@ internal sealed class TrayControlCenterWindow : Window
         Grid.SetColumn(_consoleButton, 1);
         actionsPanel.Children.Add(_consoleButton);
 
-        _snapshotButton.Content = "📸  Snapshot";
+        _snapshotButton.Content = "Prüfpunkt";
         _snapshotButton.Style = CreateActionButtonStyle();
         _snapshotButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         _snapshotButton.Click += (_, _) => SnapshotRequested?.Invoke();
@@ -713,7 +713,7 @@ internal sealed class TrayControlCenterWindow : Window
         var usbStack = new StackPanel { Spacing = 8 };
         usbStack.Children.Add(new TextBlock
         {
-            Text = "USB Share (usbipd CLI Bridge · externer Dienst)",
+            Text = "USB-Freigaben",
             FontSize = 12,
             Opacity = 0.8
         });
@@ -749,19 +749,19 @@ internal sealed class TrayControlCenterWindow : Window
             HorizontalAlignment = HorizontalAlignment.Left
         };
 
-        _usbRefreshButton.Content = "⟳  Refresh";
+        _usbRefreshButton.Content = "⟳  Neu laden";
         _usbRefreshButton.Style = CreateChipActionButtonStyle();
         _usbRefreshButton.HorizontalAlignment = HorizontalAlignment.Left;
         _usbRefreshButton.Click += (_, _) => UsbRefreshRequested?.Invoke();
         usbActions.Children.Add(_usbRefreshButton);
 
-        _usbShareButton.Content = "🔓  Share";
+        _usbShareButton.Content = "Freigeben";
         _usbShareButton.Style = CreateChipActionButtonStyle();
         _usbShareButton.HorizontalAlignment = HorizontalAlignment.Left;
         _usbShareButton.Click += (_, _) => UsbShareRequested?.Invoke();
         usbActions.Children.Add(_usbShareButton);
 
-        _usbUnshareButton.Content = "🔒  Unshare";
+        _usbUnshareButton.Content = "Sperren";
         _usbUnshareButton.Style = CreateChipActionButtonStyle();
         _usbUnshareButton.HorizontalAlignment = HorizontalAlignment.Left;
         _usbUnshareButton.Click += (_, _) => UsbUnshareRequested?.Invoke();

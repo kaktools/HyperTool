@@ -78,7 +78,8 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
 
         _listener = listener;
         _cts = new CancellationTokenSource();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var lifetime = _cts.Token;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(lifetime));
         IsRunning = true;
     }
 
@@ -145,6 +146,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
             var remoteSourceVmId = TryGetRemoteVmId(socket);
             await using var stream = new NetworkStream(socket, ownsSocket: true);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+            var messages = new BoundedLineReader(reader, 256 * 1024);
             await using var writer = new StreamWriter(stream, Encoding.UTF8, bufferSize: 1024, leaveOpen: false)
             {
                 NewLine = "\n"
@@ -155,7 +157,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
                 string? line;
                 try
                 {
-                    line = await reader.ReadLineAsync(cancellationToken);
+                    line = await messages.ReadLineAsync(cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -220,7 +222,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
                     Success = false,
                     AlreadyShared = false,
                     ErrorCode = "invalid_request",
-                    Message = "Ungültige USB-Share-Anfrage."
+                    Message = "USB-Anfrage oder VM-Identität am Socket ungültig."
                 });
         }
 
@@ -273,7 +275,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
                 {
                     Success = false,
                     ErrorCode = "invalid_request",
-                    Message = "Ungültige Guest-VM-Netzwerkanfrage."
+                    Message = "Netzwerkanfrage oder VM-Identität am Socket ungültig."
                 });
         }
 
@@ -326,7 +328,7 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
                 {
                     Success = false,
                     ErrorCode = "invalid_request",
-                    Message = "Ungültige Guest-VM-Switch-Anfrage."
+                    Message = "Switch-Anfrage oder VM-Identität am Socket ungültig."
                 });
         }
 
@@ -505,19 +507,17 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
         }, SerializerOptions);
     }
 
-    private static HostUsbShareCommandRequest? EnsureSourceVmId(HostUsbShareCommandRequest? request, string remoteSourceVmId)
+    internal static HostUsbShareCommandRequest? EnsureSourceVmId(HostUsbShareCommandRequest? request, string remoteSourceVmId)
     {
         if (request is null)
         {
             return null;
         }
 
-        if (!string.IsNullOrWhiteSpace(request.SourceVmId) || string.IsNullOrWhiteSpace(remoteSourceVmId))
-        {
-            return request;
-        }
+        if (!Guid.TryParse(remoteSourceVmId, out var vmId) || vmId == Guid.Empty)
+            return null;
 
-        request.SourceVmId = remoteSourceVmId;
+        request.SourceVmId = vmId.ToString("D");
         return request;
     }
 
@@ -528,28 +528,24 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
             return null;
         }
 
-        if (!string.IsNullOrWhiteSpace(request.SourceVmId) || string.IsNullOrWhiteSpace(remoteSourceVmId))
-        {
-            return request;
-        }
+        if (!Guid.TryParse(remoteSourceVmId, out var vmId) || vmId == Guid.Empty)
+            return null;
 
-        request.SourceVmId = remoteSourceVmId;
+        request.SourceVmId = vmId.ToString("D");
         return request;
     }
 
-    private static GuestVmNetworkSwitchCommandRequest? EnsureSourceVmId(GuestVmNetworkSwitchCommandRequest? request, string remoteSourceVmId)
+    internal static GuestVmNetworkSwitchCommandRequest? EnsureSourceVmId(GuestVmNetworkSwitchCommandRequest? request, string remoteSourceVmId)
     {
         if (request is null)
         {
             return null;
         }
 
-        if (!string.IsNullOrWhiteSpace(request.SourceVmId) || string.IsNullOrWhiteSpace(remoteSourceVmId))
-        {
-            return request;
-        }
+        if (!Guid.TryParse(remoteSourceVmId, out var vmId) || vmId == Guid.Empty)
+            return null;
 
-        request.SourceVmId = remoteSourceVmId;
+        request.SourceVmId = vmId.ToString("D");
         return request;
     }
 
@@ -719,6 +715,8 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
             .Select(entry => new UsbDeviceHostDescriptionEntry
             {
                 DeviceKey = (entry.DeviceKey ?? string.Empty).Trim(),
+                HardwareIdentityKey = entry.HardwareIdentityKey?.Trim(),
+                DeviceIdentityKey = entry.DeviceIdentityKey?.Trim(),
                 Description = (entry.Description ?? string.Empty).Trim()
             })
             .Where(entry => !string.IsNullOrWhiteSpace(entry.DeviceKey)
@@ -829,6 +827,8 @@ public sealed class HyperVSocketHostIdentityHostListener : IDisposable
         return new UsbDeviceHostDescriptionEntry
         {
             DeviceKey = (source.DeviceKey ?? string.Empty).Trim(),
+            HardwareIdentityKey = source.HardwareIdentityKey?.Trim(),
+            DeviceIdentityKey = source.DeviceIdentityKey?.Trim(),
             Description = (source.Description ?? string.Empty).Trim()
         };
     }

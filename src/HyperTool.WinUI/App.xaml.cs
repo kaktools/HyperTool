@@ -32,7 +32,7 @@ namespace HyperTool.WinUI;
 
 public sealed partial class App : Application
 {
-    private const string CurrentHostWhatsNewNoticeVersion = "2026-12-v272-release-clone";
+    private const string CurrentHostWhatsNewNoticeVersion = "v3.0.1";
     private const int HostSessionEndingCleanupTimeoutSeconds = 22;
     private const int HostUsbAutoRefreshFastSeconds = 2;
     private const int HostUsbAutoRefreshSlowSeconds = 3;
@@ -476,11 +476,11 @@ public sealed partial class App : Application
                 $"Neue Version erkannt: {currentVersion}",
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
-                "Wichtige Hinweise:",
-                "- VM-Klonen ist jetzt als dedizierte Host-Aktion verfügbar (geführter Clone-Flow über Export+Import).",
-                "- Windows-Shutdown wurde für Host+Guest gehärtet: USB-Cleanup startet früher und läuft mit erweitertem Zeitbudget.",
-                "- USB-Detach/Unshare beim Herunterfahren bleibt im Safe-Mode (ohne späte Elevation-/Service-Starts), um PowerShell-/sc.exe-Fehler zu vermeiden.",
-                "- SessionEnding blockt Windows jetzt kurz länger, damit aktive USB-Verbindungen sauber gelöst und für andere VMs wieder frei werden."
+                "Neu in HyperTool 3.0.1",
+                "• Der Gast erhält auch nach dem Abziehen des letzten USB-Geräts eine aktualisierte Liste.",
+                "• Beim Umstecken übermittelt der Host die Hardwarekennung für den Profilabgleich.",
+                "• Strg + K findet Maschinen, USB-Geräte und Freigaben.",
+                "• Sofortiges Ausschalten und das Aufheben aller USB-Freigaben erfordern eine Bestätigung."
             });
 
             var dialog = new ContentDialog
@@ -3014,16 +3014,17 @@ public sealed partial class App : Application
                 try
                 {
                     await Task.Delay(deferredDelay.Value + TimeSpan.FromMilliseconds(50));
-                    FlushPendingUsbPushBroadcast("deferred");
+                    lock (_usbPushBroadcastSync)
+                    {
+                        Interlocked.Exchange(ref _usbPushBroadcastPending, 0);
+                        FlushPendingUsbPushBroadcast("deferred");
+                    }
                 }
                 catch (Exception ex)
                 {
                     Log.Debug(ex, "Deferred USB push broadcast scheduling failed.");
                 }
-                finally
-                {
-                    Interlocked.Exchange(ref _usbPushBroadcastPending, 0);
-                }
+
             });
         }
 
@@ -3064,7 +3065,8 @@ public sealed partial class App : Application
                 ":",
                 d.IsConnected,
                 ":",
-                (d.HardwareIdentityKey ?? d.HardwareId ?? string.Empty).Trim().ToUpperInvariant(),
+                UsbAutoConnectPolicy.Hardware(d),
+                ":", d.PersistedGuid, ":", d.AttachedGuestComputerName, ":", d.ClientIpAddress,
                 ":",
                 (d.InstanceId ?? string.Empty).Trim().ToUpperInvariant(),
                 ":",
@@ -3078,17 +3080,8 @@ public sealed partial class App : Application
                 $"{entry.DeviceKey}:{entry.BlockInGuest}:{(entry.CustomName ?? string.Empty).Trim()}:{(entry.Comment ?? string.Empty).Trim()}")
             .ToArray();
 
-        if (metadataParts.Length == 0)
-        {
-            return string.Join("|", deviceParts);
-        }
-
-        if (deviceParts.Length == 0)
-        {
-            return "meta:" + string.Join("|", metadataParts);
-        }
-
-        return string.Join("|", deviceParts) + "||meta:" + string.Join("|", metadataParts);
+        // An empty catalog and a disabled host are both meaningful changes.
+        return $"usb:{_mainViewModel.HostUsbSharingEnabled}|{string.Join("|", deviceParts)}||meta:{string.Join("|", metadataParts)}";
     }
 
     private void ProcessDiagnosticsAck(HyperVSocketDiagnosticsAck ack, bool isThemeRestart)

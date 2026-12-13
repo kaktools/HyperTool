@@ -68,7 +68,6 @@ internal sealed class GuestMainWindow : Window
     private readonly Func<Task> _refreshAfterGuestVmNetworkSwitchAsync;
     private bool _isUsbClientAvailable;
     private readonly IUpdateService _updateService = new GitHubUpdateService();
-    private static readonly HttpClient UpdateDownloadClient = new();
 
     private readonly List<Button> _navButtons = [];
     private readonly ContentPresenter _pageContent = new();
@@ -109,6 +108,7 @@ internal sealed class GuestMainWindow : Window
     private string _releaseUrl = "https://github.com/KaKTools/HyperTool/releases";
     private string _installerDownloadUrl = string.Empty;
     private string _installerFileName = string.Empty;
+    private string? _installerDigest;
     private bool _updateCheckSucceeded;
     private bool _updateAvailable;
     private bool _startupUpdatePromptShown;
@@ -185,8 +185,8 @@ internal sealed class GuestMainWindow : Window
     private readonly CheckBox _checkForUpdatesOnStartupCheckBox = new() { Content = "Beim Start auf Updates prüfen" };
     private readonly CheckBox _debugLoggingCheckBox = new() { Content = "Debug-Logging aktivieren" };
     private readonly CheckBox _useHyperVSocketCheckBox = new() { Content = "Hyper-V Socket verwenden (bevorzugt)" };
-    private readonly CheckBox _usbAutoConnectCheckBox = new() { Content = "Auto-Connect für ausgewähltes Gerät" };
-    private readonly CheckBox _usbDisconnectOnExitCheckBox = new() { Content = "Disconnect beim Beenden" };
+    private readonly CheckBox _usbAutoConnectCheckBox = new() { Content = "Gerät automatisch verbinden" };
+    private readonly CheckBox _usbDisconnectOnExitCheckBox = new() { Content = "Beim Beenden trennen" };
     private readonly Border _usbHostAddressEditorCard = new()
     {
         BorderThickness = new Thickness(1),
@@ -756,7 +756,7 @@ internal sealed class GuestMainWindow : Window
             selectedKeyBeforeRefresh = _lastUsbSelectionKey;
         }
 
-        _usbDevices = devices;
+        _usbDevices = devices.ToArray();
 
         var renderMode = !_isUsbClientAvailable
             ? "client-missing"
@@ -806,17 +806,18 @@ internal sealed class GuestMainWindow : Window
         {
             _usbDeviceTemplate ??= CreateUsbDeviceTemplate();
             _usbListView.ItemTemplate = _usbDeviceTemplate;
-            _usbListView.ItemsSource = devices;
+            _usbListView.ItemsSource = _usbDevices;
             _lastUsbRenderMode = renderMode;
             _lastUsbRenderKey = renderKey;
         }
 
         if (!string.IsNullOrWhiteSpace(selectedKeyBeforeRefresh))
         {
-            var restoredIndex = devices
-                .Select((device, index) => new { device, index })
-                .FirstOrDefault(entry => string.Equals(BuildUsbSelectionKey(entry.device), selectedKeyBeforeRefresh, StringComparison.OrdinalIgnoreCase))
-                ?.index ?? -1;
+            var matches = devices.Select((device, index) => new { device, index })
+                .Where(entry => string.Equals(BuildUsbSelectionKey(entry.device), selectedKeyBeforeRefresh, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            var restoredIndex = matches.Length == 1 ? matches[0].index : matches.FirstOrDefault(entry =>
+                string.Equals(entry.device.BusId, selectedBeforeRefresh?.BusId, StringComparison.OrdinalIgnoreCase))?.index ?? -1;
 
             _usbListView.SelectedIndex = restoredIndex;
             if (restoredIndex >= 0)
@@ -843,6 +844,7 @@ internal sealed class GuestMainWindow : Window
         return string.Join("|", devices.Select(device => string.Join(";", new[]
         {
             (device.BusId ?? string.Empty).Trim(),
+            BuildUsbSelectionKey(device),
             device.IsAttachedByOtherGuest ? "1" : "0",
             device.IsGuestConnectionBlocked ? "1" : "0",
             device.IsAttachedInCurrentGuest ? "1" : "0",
@@ -859,66 +861,8 @@ internal sealed class GuestMainWindow : Window
         })));
     }
 
-    private static string BuildUsbSelectionKey(UsbIpDeviceInfo? device)
-    {
-        if (device is null)
-        {
-            return string.Empty;
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.DeviceIdentityKey))
-        {
-            return device.DeviceIdentityKey.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.PersistedGuid))
-        {
-            return "guid:" + device.PersistedGuid.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.InstanceId))
-        {
-            return "instance:" + device.InstanceId.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.HardwareIdentityKey))
-        {
-            var hardwareKey = NormalizeUsbHardwareId(device.HardwareIdentityKey);
-            var selectionKey = "hardware:" + hardwareKey;
-            if (!IsPreciseUsbHardwareIdentity(hardwareKey)
-                && !string.IsNullOrWhiteSpace(device.BusId))
-            {
-                selectionKey += "|busid:" + device.BusId.Trim();
-            }
-
-            return selectionKey;
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.HardwareId))
-        {
-            var hardwareKey = NormalizeUsbHardwareId(device.HardwareId);
-            var selectionKey = "hardware:" + hardwareKey;
-            if (!IsPreciseUsbHardwareIdentity(hardwareKey)
-                && !string.IsNullOrWhiteSpace(device.BusId))
-            {
-                selectionKey += "|busid:" + device.BusId.Trim();
-            }
-
-            return selectionKey;
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.Description))
-        {
-            return "description:" + device.Description.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.BusId))
-        {
-            return "bus:" + device.BusId.Trim();
-        }
-
-        return string.Empty;
-    }
+    private static string BuildUsbSelectionKey(UsbIpDeviceInfo? device) =>
+        device is null ? string.Empty : UsbAutoConnectPolicy.ProfileKey(device);
 
     public void UpdateUsbClientAvailability(bool isUsbClientAvailable)
     {
@@ -970,6 +914,41 @@ internal sealed class GuestMainWindow : Window
         {
             AppendNotification($"[Error] Hyper-V Socket Test fehlgeschlagen: {ex.Message}");
         }
+    }
+
+    private IEnumerable<SearchTarget> SearchTargets()
+    {
+        yield return new("USB-Geräte", "verbinden trennen usbip", () => SelectMenuIndexAsync(0));
+        yield return new("Freigaben", "Shared Folder WinFsp Laufwerk Ordner", () => SelectMenuIndexAsync(1));
+        yield return new("Netzwerk", "Adapter Switch IP", () => SelectMenuIndexAsync(2));
+        yield return new("Einstellungen", "Design Autostart Tray", () => SelectMenuIndexAsync(3));
+        yield return new("Info & Updates", "Version Diagnose", () => SelectMenuIndexAsync(4));
+        yield return new("Hyper-V Socket testen", "Diagnose Verbindung", async () =>
+        {
+            await SelectMenuIndexAsync(4);
+            if (_selectedMenuIndex == 4) await RunTransportDiagnosticsTestAsync();
+        });
+        yield return new("Hilfe", "Anleitung", () => { OpenHelpWindow(); return Task.CompletedTask; });
+        foreach (var device in _usbDevices)
+        {
+            yield return SearchTarget.Usb(device, async () =>
+            {
+                await SelectMenuIndexAsync(0);
+                if (_selectedMenuIndex != 0) return;
+                var current = _usbListView.Items.OfType<UsbIpDeviceInfo>().FirstOrDefault(item =>
+                    BuildUsbSelectionKey(item) == BuildUsbSelectionKey(device) && item.BusId == device.BusId);
+                if (current is null) { AppendNotification("[Warn] USB-Gerät ist nicht mehr verfügbar."); return; }
+                _usbListView.SelectedItem = current;
+                _usbListView.ScrollIntoView(current);
+            });
+        }
+        foreach (var mapping in _sharedFolderMappings)
+            yield return new($"Ordner  ·  {mapping.Label}  ·  {mapping.DriveLetter}:", mapping.SharePath, async () =>
+            {
+                await SelectMenuIndexAsync(1);
+                var current = _sharedFolderMappings.FirstOrDefault(item => item.Id == mapping.Id);
+                if (_selectedMenuIndex == 1 && current is not null) _sharedFolderMappingsListView.ScrollIntoView(current);
+            });
     }
 
     private UIElement BuildLayout()
@@ -1034,16 +1013,25 @@ internal sealed class GuestMainWindow : Window
         });
         titleRow.Children.Add(new TextBlock
         {
-            Text = "HyperTool Guest",
-            FontSize = 24,
+            Text = "HyperTool",
+            FontSize = 21,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+        });
+        titleRow.Children.Add(new Border
+        {
+            Background = Application.Current.Resources["AccentSoftBrush"] as Brush,
+            CornerRadius = new CornerRadius(5), Padding = new Thickness(8, 3, 8, 3),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock { Text = "GUEST   /   V3", FontSize = 11,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = Application.Current.Resources["AccentStrongBrush"] as Brush }
         });
         titleStack.Children.Add(titleRow);
         _headerSubtitleText = new TextBlock
         {
-            Text = "dein nützlicher Hyper V Helfer",
+            Text = Environment.MachineName,
             Opacity = 0.8,
-            Margin = new Thickness(0, 0, 0, 6)
+            Margin = new Thickness(0)
         };
         titleStack.Children.Add(_headerSubtitleText);
 
@@ -1081,9 +1069,9 @@ internal sealed class GuestMainWindow : Window
 
         var helpButton = new Button
         {
-            Width = 54,
-            Height = 54,
-            CornerRadius = new CornerRadius(12),
+            Width = 42,
+            Height = 42,
+            CornerRadius = new CornerRadius(9),
             BorderThickness = new Thickness(1),
             BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
             Background = Application.Current.Resources["PanelBackgroundBrush"] as Brush,
@@ -1091,13 +1079,14 @@ internal sealed class GuestMainWindow : Window
             Content = new TextBlock
             {
                 Text = "?",
-                FontSize = 28,
+                FontSize = 21,
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextAlignment = TextAlignment.Center
             }
         };
+        ToolTipService.SetToolTip(helpButton, "Hilfe");
         helpButton.Click += (_, _) => OpenHelpWindow();
         titleActions.Children.Add(helpButton);
 
@@ -1106,22 +1095,25 @@ internal sealed class GuestMainWindow : Window
             BorderThickness = new Thickness(1),
             BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
             Background = Application.Current.Resources["PanelBackgroundBrush"] as Brush,
-            CornerRadius = new CornerRadius(12),
-            Width = 54,
-            Height = 54,
+            CornerRadius = new CornerRadius(9),
+            Width = 42,
+            Height = 42,
             Padding = new Thickness(6)
         };
         var logo = new Image
         {
             Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/Logo.png")),
-            Width = 40,
-            Height = 40,
+            Width = 28,
+            Height = 28,
             RenderTransform = _logoRotateTransform,
             RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5)
         };
+        logoBorder.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D));
         logoBorder.Child = logo;
         logoBorder.Tapped += (_, _) => RunLogoEasterEgg();
         titleActions.Children.Add(logoBorder);
+        titleActions.Children.Insert(0, WorkspaceControls.Search(headerGrid, SearchTargets,
+            message => AppendNotification("[Warn] " + message)));
 
         Grid.SetRow(titleActions, 0);
         Grid.SetColumn(titleActions, 2);
@@ -1202,13 +1194,14 @@ internal sealed class GuestMainWindow : Window
             Padding = new Thickness(10)
         };
 
-        var sidebarStack = new StackPanel { Spacing = 8 };
-        sidebarStack.Children.Add(CreateNavButton("🔗", "USB", 0));
-        sidebarStack.Children.Add(CreateNavButton("📁", "Shared Folder", 1));
-        sidebarStack.Children.Add(CreateNavButton("🌐", "Netzwerk", 2));
-        sidebarStack.Children.Add(CreateNavButton("⚙", "Einstellungen", 3));
-        sidebarStack.Children.Add(CreateNavButton("ℹ", "Info", 4));
+        var sidebarStack = new StackPanel { Spacing = 4 };
+        sidebarStack.Children.Add(CreateNavButton("\uE88E", "USB-Geräte", 0));
+        sidebarStack.Children.Add(CreateNavButton("\uE8B7", "Freigaben", 1));
+        sidebarStack.Children.Add(CreateNavButton("\uE774", "Netzwerk", 2));
+        sidebarStack.Children.Add(CreateNavButton("\uE713", "Einstellungen", 3));
+        sidebarStack.Children.Add(CreateNavButton("\uE946", "Info & Updates", 4));
 
+        WorkspaceControls.LayoutNavigation(mainGrid, _navButtons, 960);
         sidebar.Child = new ScrollViewer
         {
             Content = sidebarStack,
@@ -1238,7 +1231,7 @@ internal sealed class GuestMainWindow : Window
 
         var topRow = new Grid { ColumnSpacing = 8 };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        topRow.Children.Add(new TextBlock { Text = "Notifications", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        topRow.Children.Add(new TextBlock { Text = "Aktivitäten", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         bottom.Children.Add(topRow);
 
         var summaryGrid = new Grid { ColumnSpacing = 8 };
@@ -1284,8 +1277,8 @@ internal sealed class GuestMainWindow : Window
         _notificationExpandedGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         var expandedButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        expandedButtons.Children.Add(CreateIconButton("⧉", "Copy", onClick: (_, _) => CopyNotificationsToClipboard()));
-        expandedButtons.Children.Add(CreateIconButton("⌫", "Clear", onClick: (_, _) =>
+        expandedButtons.Children.Add(CreateIconButton("⧉", "Kopieren", onClick: (_, _) => CopyNotificationsToClipboard()));
+        expandedButtons.Children.Add(CreateIconButton("⌫", "Leeren", onClick: (_, _) =>
         {
             _notifications.Clear();
             _statusText.Text = "Keine Notifications.";
@@ -1831,7 +1824,7 @@ internal sealed class GuestMainWindow : Window
 
         headerLeft.Children.Add(new TextBlock
         {
-            Text = "USB-Share (USB/IP-WIN2 Client im Hintergrund)",
+            Text = "USB-Geräte vom Host",
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         });
@@ -1843,7 +1836,7 @@ internal sealed class GuestMainWindow : Window
 
         actionsStack.Children.Add(headerRow);
 
-        _usbRuntimeInstallButton = CreateIconButton("⬇", "Installation usbip-win2", onClick: async (_, _) => await InstallGuestUsbRuntimeAsync());
+        _usbRuntimeInstallButton = CreateIconButton("⬇", "usbip-win2 installieren", onClick: async (_, _) => await InstallGuestUsbRuntimeAsync());
         _usbRuntimeRestartButton = CreateIconButton(ToolRestartIcon, ToolRestartLabel, onClick: async (_, _) => await RestartGuestToolAsync());
         _usbRuntimeInstallButton.Visibility = Visibility.Collapsed;
         _usbRuntimeRestartButton.Visibility = Visibility.Collapsed;
@@ -1852,50 +1845,40 @@ internal sealed class GuestMainWindow : Window
         usbRuntimeActionsRow.Children.Add(_usbRuntimeRestartButton);
         actionsStack.Children.Add(usbRuntimeActionsRow);
 
-        var actionRow = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        _usbRefreshButton = CreateIconButton("⟳", "Refresh", onClick: async (_, _) => await RefreshUsbAsync());
-        _usbConnectButton = CreateIconButton("🔗", "Connect", onClick: async (_, _) => await ConnectUsbAsync());
-        _usbDisconnectButton = CreateIconButton("⏏", "Disconnect", onClick: async (_, _) => await DisconnectUsbAsync());
+        var actionRow = new ActionPanel();
+        var options = new ActionPanel();
+        _usbRefreshButton = CreateIconButton("⟳", "Aktualisieren", onClick: async (_, _) => await RefreshUsbAsync());
+        _usbConnectButton = CreateIconButton("🔗", "Verbinden", onClick: async (_, _) => await ConnectUsbAsync());
+        _usbDisconnectButton = CreateIconButton("⏏", "Trennen", onClick: async (_, _) => await DisconnectUsbAsync());
 
         _usbRefreshButton.IsEnabled = IsUsbRefreshAvailable();
         _usbConnectButton.IsEnabled = IsUsbFeatureUsable();
         _usbDisconnectButton.IsEnabled = IsUsbFeatureUsable();
 
-        Grid.SetColumn(_usbRefreshButton, 0);
-        Grid.SetColumn(_usbConnectButton, 1);
-        Grid.SetColumn(_usbDisconnectButton, 2);
-        Grid.SetColumn(_usbAutoConnectCheckBox, 3);
-        Grid.SetColumn(_usbDisconnectOnExitCheckBox, 4);
 
         actionRow.Children.Add(_usbRefreshButton);
         actionRow.Children.Add(_usbConnectButton);
         actionRow.Children.Add(_usbDisconnectButton);
 
         _usbAutoConnectCheckBox.IsEnabled = IsUsbFeatureUsable();
-        _usbAutoConnectCheckBox.Margin = new Thickness(6, 0, 0, 0);
+        _usbAutoConnectCheckBox.Margin = new Thickness(0);
         _usbAutoConnectCheckBox.VerticalAlignment = VerticalAlignment.Center;
         _usbAutoConnectCheckBox.HorizontalAlignment = HorizontalAlignment.Left;
         _usbAutoConnectCheckBox.Checked += async (_, _) => await SetSelectedUsbDeviceAutoConnectAsync(true);
         _usbAutoConnectCheckBox.Unchecked += async (_, _) => await SetSelectedUsbDeviceAutoConnectAsync(false);
-        actionRow.Children.Add(_usbAutoConnectCheckBox);
+        options.Children.Add(_usbAutoConnectCheckBox);
 
         _usbDisconnectOnExitCheckBox.IsEnabled = IsUsbFeatureUsable();
-        _usbDisconnectOnExitCheckBox.Margin = new Thickness(6, 0, 0, 0);
+        _usbDisconnectOnExitCheckBox.Margin = new Thickness(0);
         _usbDisconnectOnExitCheckBox.VerticalAlignment = VerticalAlignment.Center;
         _usbDisconnectOnExitCheckBox.HorizontalAlignment = HorizontalAlignment.Left;
         _usbDisconnectOnExitCheckBox.IsChecked = _config.Usb?.DisconnectOnExit != false;
         _usbDisconnectOnExitCheckBox.Checked += async (_, _) => await SetUsbDisconnectOnExitAsync(true);
         _usbDisconnectOnExitCheckBox.Unchecked += async (_, _) => await SetUsbDisconnectOnExitAsync(false);
-        actionRow.Children.Add(_usbDisconnectOnExitCheckBox);
+        options.Children.Add(_usbDisconnectOnExitCheckBox);
 
         actionsStack.Children.Add(actionRow);
+        actionsStack.Children.Add(options);
 
         if (!_isUsbClientAvailable)
         {
@@ -1910,7 +1893,7 @@ internal sealed class GuestMainWindow : Window
 
         actionsStack.Children.Add(new TextBlock
         {
-            Text = "Hinweis: Für USB-Share muss am Host 'RemoteFX USB Device Redirection' in den Richtlinien deaktiviert sein.",
+            Text = "Gerät auswählen und verbinden. Fehlt ein Gerät, prüfe die Freigabe am Host.",
             TextWrapping = TextWrapping.Wrap,
             Opacity = 0.88,
             Foreground = Application.Current.Resources["TextMutedBrush"] as Brush
@@ -1951,7 +1934,7 @@ internal sealed class GuestMainWindow : Window
 
         var deviceHeader = new TextBlock
         {
-            Text = "Device",
+            Text = "Gerät",
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Opacity = 0.9,
             TextAlignment = TextAlignment.Left
@@ -2022,7 +2005,7 @@ internal sealed class GuestMainWindow : Window
             <Border x:Name='UsbStatusBadgeBorder' CornerRadius='10' Padding='8,2,8,2' BorderThickness='1' HorizontalAlignment='Left' VerticalAlignment='Center'>
                 <TextBlock x:Name='UsbStatusBadgeText' FontWeight='SemiBold' FontSize='11' Text='UNKNOWN'/>
             </Border>
-            <TextBlock x:Name='UsbDeviceNameText' Grid.Column='1' Text='{Binding DeviceDisplayName}' TextTrimming='CharacterEllipsis' TextWrapping='NoWrap' VerticalAlignment='Center'/>
+            <TextBlock x:Name='UsbDeviceNameText' Grid.Column='1' TextTrimming='CharacterEllipsis' TextWrapping='NoWrap' VerticalAlignment='Center'/>
             <TextBlock x:Name='UsbDeviceCommentText' Grid.Column='2' Text='{Binding CustomCommentDisplay, Mode=OneWay}' TextTrimming='CharacterEllipsis' TextWrapping='NoWrap' VerticalAlignment='Center' Opacity='0.92'/>
         </Grid>
     </Border>
@@ -2059,13 +2042,13 @@ internal sealed class GuestMainWindow : Window
         var isAttached = !isBusy && (device.IsAttachedInCurrentGuest || (device.IsAttached && !device.IsAttachedByOtherGuest));
         var isConnected = !isBusy && !isAttached && device.IsConnected;
 
-        statusBadgeText.Text = isBusy
-            ? "BUSY"
-            : isAttached
-                ? "ATTACHED"
-                : isConnected
-                    ? "CONNECTED"
-                    : (device.StateText ?? "Unknown").Trim().ToUpperInvariant();
+        nameText.Text = $"{device.BusId}  ·  {(string.IsNullOrWhiteSpace(device.CustomName) ? device.Description : device.CustomName)}";
+        statusBadgeText.Text = device.IsGuestConnectionBlocked ? "Gesperrt"
+            : isBusy ? "Belegt"
+            : isAttached ? "Verbunden"
+            : isConnected ? "Erkannt"
+            : device.IsRemoteAvailable ? "Verfügbar"
+            : device.IsShared ? "Freigegeben" : "Unbekannt";
         ApplyUsbStatusBadgeBrushes(statusBadgeBorder, statusBadgeText, templateRoot.ActualTheme, isBusy, isAttached, isConnected);
 
         if (isBusy)
@@ -2312,7 +2295,7 @@ internal sealed class GuestMainWindow : Window
         actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         actionsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var refreshHostListButton = CreateIconButton("⟳", "Refresh", onClick: async (_, _) => await SyncSharedFoldersFromHostAsync(forceHostFeatureRefresh: true));
+        var refreshHostListButton = CreateIconButton("⟳", "Aktualisieren", onClick: async (_, _) => await SyncSharedFoldersFromHostAsync(forceHostFeatureRefresh: true));
         Grid.SetColumn(refreshHostListButton, 0);
         actionsRow.Children.Add(refreshHostListButton);
 
@@ -2698,7 +2681,7 @@ internal sealed class GuestMainWindow : Window
         var sharedFolderChipPalette = ResolveHostFeatureChipPalette(effectiveEnabled);
         _sharedFolderHostFeatureStatusChip.Background = sharedFolderChipPalette.chipBackground;
         _sharedFolderHostFeatureStatusChip.BorderBrush = sharedFolderChipPalette.chipBorder;
-        _sharedFolderHostFeatureStatusChipText.Text = effectiveEnabled ? "Share Aktiv" : "Share Inaktiv";
+        _sharedFolderHostFeatureStatusChipText.Text = effectiveEnabled ? "Freigaben aktiv" : "Freigaben inaktiv";
         _sharedFolderHostFeatureStatusChipText.Foreground = sharedFolderChipPalette.textForeground;
 
         _sharedFolderPageFeatureStatusChip.Background = sharedFolderChipPalette.chipBackground;
@@ -3356,7 +3339,7 @@ internal sealed class GuestMainWindow : Window
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
         });
 
-        _guestVmNetworkRefreshButton = CreateIconButton("⟳", "Refresh", onClick: async (_, _) => await RefreshGuestVmNetworkOverviewAsync());
+        _guestVmNetworkRefreshButton = CreateIconButton("⟳", "Aktualisieren", onClick: async (_, _) => await RefreshGuestVmNetworkOverviewAsync());
         _guestVmNetworkRefreshButton.Padding = new Thickness(10, 0, 10, 0);
         _guestVmNetworkRefreshButton.MinWidth = 104;
         _guestVmNetworkRefreshButton.Height = 30;
@@ -4470,12 +4453,7 @@ internal sealed class GuestMainWindow : Window
         for (var index = 0; index < _navButtons.Count; index++)
         {
             var isSelected = index == _selectedMenuIndex;
-            _navButtons[index].Background = isSelected
-                ? Application.Current.Resources["AccentSoftBrush"] as Brush
-                : Application.Current.Resources["SurfaceSoftBrush"] as Brush;
-            _navButtons[index].BorderBrush = isSelected
-                ? Application.Current.Resources["AccentBrush"] as Brush
-                : Application.Current.Resources["PanelBorderBrush"] as Brush;
+            WorkspaceControls.SelectNavigation(_navButtons[index], isSelected);
         }
     }
 
@@ -4836,115 +4814,6 @@ internal sealed class GuestMainWindow : Window
         return (palette.chipBackground, palette.chipBorder, palette.textForeground);
     }
 
-    private static string BuildAutoConnectKey(UsbIpDeviceInfo device)
-    {
-        var specific = BuildAutoConnectSpecificKey(device);
-        if (!string.IsNullOrWhiteSpace(specific))
-        {
-            return specific;
-        }
-
-        return BuildAutoConnectBaseKey(device);
-    }
-
-    private static string BuildAutoConnectBaseKey(UsbIpDeviceInfo device)
-    {
-        if (!string.IsNullOrWhiteSpace(device.DeviceIdentityKey))
-        {
-            return device.DeviceIdentityKey.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.HardwareIdentityKey))
-        {
-            return "hardware:" + NormalizeUsbHardwareId(device.HardwareIdentityKey);
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.PersistedGuid))
-        {
-            return "guid:" + device.PersistedGuid.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.InstanceId))
-        {
-            return "instance:" + device.InstanceId.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.HardwareId))
-        {
-            return "hardware:" + NormalizeUsbHardwareId(device.HardwareId);
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.Description))
-        {
-            return "description:" + device.Description.Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(device.BusId))
-        {
-            return "busid:" + device.BusId.Trim();
-        }
-
-        return string.Empty;
-    }
-
-    private static bool IsAutoConnectKeyMatch(string configuredKey, string baseKey)
-    {
-        if (string.IsNullOrWhiteSpace(configuredKey) || string.IsNullOrWhiteSpace(baseKey))
-        {
-            return false;
-        }
-
-        if (string.Equals(configuredKey, baseKey, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        var legacyMetaPrefix = baseKey + "|meta:";
-        return configuredKey.StartsWith(legacyMetaPrefix, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string BuildAutoConnectSpecificKey(UsbIpDeviceInfo device)
-    {
-        var baseKey = BuildAutoConnectBaseKey(device);
-        if (string.IsNullOrWhiteSpace(baseKey))
-        {
-            return string.Empty;
-        }
-
-        var label = !string.IsNullOrWhiteSpace(device.CustomName)
-            ? device.CustomName
-            : device.CustomComment;
-
-        if (string.IsNullOrWhiteSpace(label))
-        {
-            return string.Empty;
-        }
-
-        return baseKey + "|meta:" + label.Trim().ToUpperInvariant();
-    }
-
-    private static string NormalizeUsbHardwareId(string? hardwareId)
-    {
-        if (string.IsNullOrWhiteSpace(hardwareId))
-        {
-            return string.Empty;
-        }
-
-        var normalized = hardwareId.Trim().ToUpperInvariant();
-        if (normalized.StartsWith("USB\\", StringComparison.Ordinal))
-        {
-            normalized = normalized.Substring(4);
-        }
-
-        return normalized;
-    }
-
-    private static bool IsPreciseUsbHardwareIdentity(string hardwareIdentity)
-    {
-        return !string.IsNullOrWhiteSpace(hardwareIdentity)
-               && hardwareIdentity.Contains("&REV_", StringComparison.OrdinalIgnoreCase);
-    }
-
     private async Task SetUsbDisconnectOnExitAsync(bool enabled)
     {
         try
@@ -4963,8 +4832,8 @@ internal sealed class GuestMainWindow : Window
             _config.Usb.DisconnectOnExit = enabled;
             await _saveConfigAsync(_config);
             AppendNotification(enabled
-                ? "[Info] USB-Disconnect beim Beenden aktiviert."
-                : "[Info] USB-Disconnect beim Beenden deaktiviert.");
+                ? "[Info] USB-Beim Beenden trennen aktiviert."
+                : "[Info] USB-Beim Beenden trennen deaktiviert.");
         }
         catch (Exception ex)
         {
@@ -4997,22 +4866,10 @@ internal sealed class GuestMainWindow : Window
         }
 
         var keys = _config.Usb?.AutoConnectDeviceKeys ?? [];
-        var baseKey = BuildAutoConnectBaseKey(selected);
-        var specificKey = BuildAutoConnectSpecificKey(selected);
-        var hasAmbiguousBaseKey = !string.IsNullOrWhiteSpace(baseKey)
-            && _usbDevices.Count(candidate =>
-                !string.IsNullOrWhiteSpace(candidate.BusId)
-                && string.Equals(BuildAutoConnectBaseKey(candidate), baseKey, StringComparison.OrdinalIgnoreCase)) > 1;
-
-        return !string.IsNullOrWhiteSpace(baseKey)
-            && (
-                (!string.IsNullOrWhiteSpace(specificKey)
-                    && keys.Contains(specificKey, StringComparer.OrdinalIgnoreCase))
-                || (!hasAmbiguousBaseKey
-                    && keys.Any(configuredKey => IsAutoConnectKeyMatch(configuredKey, baseKey))));
+        return UsbAutoConnectPolicy.IsConfigured(keys, _usbDevices, selected);
     }
 
-    private async Task SetSelectedUsbDeviceAutoConnectAsync(bool enabled)
+    private async Task SetSelectedUsbDeviceAutoConnectAsync(bool enabled, UsbIpDeviceInfo? target = null)
     {
         try
         {
@@ -5021,13 +4878,10 @@ internal sealed class GuestMainWindow : Window
                 return;
             }
 
-            var selected = GetSelectedUsbDevice();
-            if (selected is null)
-            {
-                return;
-            }
+            var selected = target ?? GetSelectedUsbDevice();
+            if (selected is null) return;
 
-            var key = BuildAutoConnectKey(selected);
+            var key = UsbAutoConnectPolicy.ProfileKey(selected);
             if (string.IsNullOrWhiteSpace(key))
             {
                 AppendNotification("[Warn] Auto-Connect konnte für dieses Gerät nicht gespeichert werden.");
@@ -5037,61 +4891,31 @@ internal sealed class GuestMainWindow : Window
 
             _config.Usb ??= new GuestUsbSettings();
             var keys = _config.Usb.AutoConnectDeviceKeys ?? [];
-            var changed = false;
-            var baseKey = BuildAutoConnectBaseKey(selected);
-            var specificKey = BuildAutoConnectSpecificKey(selected);
-            if (!string.IsNullOrWhiteSpace(specificKey))
+            if (enabled && !UsbAutoConnectPolicy.IsConfigured([key], _usbDevices, selected))
             {
-                key = specificKey;
-            }
-            var legacyMetaPrefix = string.IsNullOrWhiteSpace(baseKey) ? string.Empty : baseKey + "|meta:";
-            var usesSpecificKey = !string.IsNullOrWhiteSpace(specificKey)
-                && string.Equals(key, specificKey, StringComparison.OrdinalIgnoreCase);
-
-            if (enabled)
-            {
-                if (!keys.Contains(key, StringComparer.OrdinalIgnoreCase))
-                {
-                    keys.Add(key);
-                    changed = true;
-                }
-
-                if (usesSpecificKey && !string.IsNullOrWhiteSpace(baseKey))
-                {
-                    changed = keys.RemoveAll(existing =>
-                        string.Equals(existing, baseKey, StringComparison.OrdinalIgnoreCase)) > 0 || changed;
-                }
-
-                if (!string.IsNullOrWhiteSpace(legacyMetaPrefix))
-                {
-                    changed = keys.RemoveAll(existing =>
-                        !string.Equals(existing, key, StringComparison.OrdinalIgnoreCase)
-                        && existing.StartsWith(legacyMetaPrefix, StringComparison.OrdinalIgnoreCase)) > 0 || changed;
-                }
-            }
-            else
-            {
-                changed = keys.RemoveAll(existing =>
-                        string.Equals(existing, key, StringComparison.OrdinalIgnoreCase)
-                        || (!string.IsNullOrWhiteSpace(baseKey)
-                            && IsAutoConnectKeyMatch(existing, baseKey))) > 0;
-            }
-
-            if (!changed)
-            {
+                AppendNotification("[Warn] Gerät nicht eindeutig. Bitte am Host einen eindeutigen Namen vergeben.");
+                UpdateAutoConnectToggleFromSelection();
                 return;
             }
 
-            _config.Usb.AutoConnectDeviceKeys = keys
-                .Where(static entry => !string.IsNullOrWhiteSpace(entry))
-                .Select(static entry => entry.Trim())
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            await _saveConfigAsync(_config);
+            var updated = UsbAutoConnectPolicy.Update(keys, selected, enabled);
+            if (updated.SequenceEqual(keys, StringComparer.OrdinalIgnoreCase)) return;
+            _config.Usb.AutoConnectDeviceKeys = updated;
+            try
+            {
+                await _saveConfigAsync(_config);
+            }
+            catch
+            {
+                _config.Usb.AutoConnectDeviceKeys = keys;
+                UpdateAutoConnectToggleFromSelection();
+                throw;
+            }
             AppendNotification(enabled
                 ? $"[Info] Auto-Connect aktiviert für: {selected.Description}"
                 : $"[Info] Auto-Connect deaktiviert für: {selected.Description}");
+            UpdateAutoConnectToggleFromSelection();
+            if (enabled && UsbAutoConnectPolicy.IsCandidate(selected)) await RefreshUsbAsync();
         }
         catch (Exception ex)
         {
@@ -5340,7 +5164,7 @@ internal sealed class GuestMainWindow : Window
         {
             if (autoConnectWasEnabled && disableAutoConnectAfterDisconnect)
             {
-                await SetSelectedUsbDeviceAutoConnectAsync(false);
+                await SetSelectedUsbDeviceAutoConnectAsync(false, selected);
             }
 
             AppendNotification("[Info] Aktualisiere USB-Liste in 3 Sekunden …");
@@ -5500,23 +5324,8 @@ internal sealed class GuestMainWindow : Window
                 return;
             }
 
-            var targetDirectory = IOPath.Combine(IOPath.GetTempPath(), "HyperTool", "runtime-installers");
-            Directory.CreateDirectory(targetDirectory);
-
-            var fileName = ResolveInstallerFileName(
-                installerResult.InstallerDownloadUrl,
-                installerResult.InstallerFileName,
-                "usbip-win2-x64.exe");
-
-            var installerPath = IOPath.Combine(targetDirectory, fileName);
-
-            AppendNotification($"[Info] Lade usbip-win2 herunter: {fileName}");
-            using (var response = await UpdateDownloadClient.GetAsync(installerResult.InstallerDownloadUrl, CancellationToken.None))
-            {
-                response.EnsureSuccessStatusCode();
-                await using var stream = new FileStream(installerPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                await response.Content.CopyToAsync(stream);
-            }
+            var installerPath = await InstallerDownload.FetchAsync(installerResult.InstallerDownloadUrl,
+                installerResult.InstallerFileName!, installerResult.InstallerDigest, CancellationToken.None);
 
             var extension = IOPath.GetExtension(installerPath);
             if (string.Equals(extension, ".msi", StringComparison.OrdinalIgnoreCase))
@@ -5584,23 +5393,8 @@ internal sealed class GuestMainWindow : Window
                 return;
             }
 
-            var targetDirectory = IOPath.Combine(IOPath.GetTempPath(), "HyperTool", "runtime-installers");
-            Directory.CreateDirectory(targetDirectory);
-
-            var fileName = ResolveInstallerFileName(
-                installerResult.InstallerDownloadUrl,
-                installerResult.InstallerFileName,
-                "winfsp-x64.msi");
-
-            var installerPath = IOPath.Combine(targetDirectory, fileName);
-
-            AppendNotification($"[Info] Lade WinFsp herunter: {fileName}");
-            using (var response = await UpdateDownloadClient.GetAsync(installerResult.InstallerDownloadUrl, CancellationToken.None))
-            {
-                response.EnsureSuccessStatusCode();
-                await using var stream = new FileStream(installerPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                await response.Content.CopyToAsync(stream);
-            }
+            var installerPath = await InstallerDownload.FetchAsync(installerResult.InstallerDownloadUrl,
+                installerResult.InstallerFileName!, installerResult.InstallerDigest, CancellationToken.None);
 
             var extension = IOPath.GetExtension(installerPath);
             if (string.Equals(extension, ".msi", StringComparison.OrdinalIgnoreCase))
@@ -5784,6 +5578,7 @@ internal sealed class GuestMainWindow : Window
         {
             _installerDownloadUrl = result.InstallerDownloadUrl ?? string.Empty;
             _installerFileName = result.InstallerFileName ?? string.Empty;
+            _installerDigest = result.InstallerDigest;
         }
         else
         {
@@ -5806,7 +5601,7 @@ internal sealed class GuestMainWindow : Window
         {
             if (string.IsNullOrWhiteSpace(_installerDownloadUrl))
             {
-                AppendNotification("[Warn] Update gefunden, aber kein Guest-Installer-Asset erkannt.");
+                AppendNotification("[Warn] Update gefunden, aber kein passendes Guest-Setup mit SHA-256 gefunden.");
             }
             else
             {
@@ -5846,19 +5641,7 @@ internal sealed class GuestMainWindow : Window
 
             AppendNotification("[Info] Lade Update-Installer herunter...");
 
-            var targetDirectory = IOPath.Combine(IOPath.GetTempPath(), "HyperTool", "updates");
-            Directory.CreateDirectory(targetDirectory);
-
-            var fileName = ResolveInstallerFileName(_installerDownloadUrl, _installerFileName);
-            var installerPath = IOPath.Combine(targetDirectory, fileName);
-
-            using var response = await UpdateDownloadClient.GetAsync(_installerDownloadUrl, CancellationToken.None);
-            response.EnsureSuccessStatusCode();
-
-            await using (var stream = new FileStream(installerPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                await response.Content.CopyToAsync(stream);
-            }
+            var installerPath = await InstallerDownload.FetchAsync(_installerDownloadUrl, _installerFileName, _installerDigest, CancellationToken.None);
 
             AppendNotification($"[Info] Installer gespeichert: {installerPath}");
 
@@ -5947,7 +5730,7 @@ internal sealed class GuestMainWindow : Window
         var usbChipPalette = ResolveHostFeatureChipPalette(usbEffectiveEnabled);
         _usbHostFeatureStatusChip.Background = usbChipPalette.chipBackground;
         _usbHostFeatureStatusChip.BorderBrush = usbChipPalette.chipBorder;
-        _usbHostFeatureStatusChipText.Text = usbEffectiveEnabled ? "USB Aktiv" : "USB Inaktiv";
+        _usbHostFeatureStatusChipText.Text = usbEffectiveEnabled ? "USB aktiv" : "USB inaktiv";
         _usbHostFeatureStatusChipText.Foreground = usbChipPalette.textForeground;
 
         _usbPageFeatureStatusChip.Background = usbChipPalette.chipBackground;
@@ -5984,7 +5767,7 @@ internal sealed class GuestMainWindow : Window
             _usbDisconnectButton.IsEnabled = featureUsable;
         }
 
-        _usbAutoConnectCheckBox.IsEnabled = featureUsable;
+        _usbAutoConnectCheckBox.IsEnabled = featureUsable && GetSelectedUsbDevice() is not null;
         _usbDisconnectOnExitCheckBox.IsEnabled = featureUsable;
     }
 
@@ -6120,25 +5903,6 @@ internal sealed class GuestMainWindow : Window
         return false;
     }
 
-    private static string ResolveInstallerFileName(string downloadUrl, string? fileName, string defaultFileName = "HyperTool-Guest-Setup.exe")
-    {
-        if (!string.IsNullOrWhiteSpace(fileName))
-        {
-            return fileName.Trim();
-        }
-
-        if (Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri))
-        {
-            var inferred = IOPath.GetFileName(uri.LocalPath);
-            if (!string.IsNullOrWhiteSpace(inferred))
-            {
-                return inferred;
-            }
-        }
-
-        return defaultFileName;
-    }
-
     private void OnLoggerEntryWritten(string message)
     {
         var compactMessage = CompactLoggerNotification(message);
@@ -6207,52 +5971,7 @@ internal sealed class GuestMainWindow : Window
 
     private Button CreateNavButton(string icon, string title, int index)
     {
-        var button = new Button
-        {
-            Padding = new Thickness(8, 8, 8, 8),
-            MinHeight = 78,
-            CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(1),
-            BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
-            Background = Application.Current.Resources["SurfaceSoftBrush"] as Brush,
-            HorizontalAlignment = HorizontalAlignment.Stretch
-        };
-
-        var content = new StackPanel { Spacing = 4, HorizontalAlignment = HorizontalAlignment.Center };
-        var navIconHost = new Grid
-        {
-            Width = 36,
-            Height = 36,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        navIconHost.Children.Add(new Viewbox
-        {
-            Stretch = Stretch.Uniform,
-            Margin = new Thickness(1),
-            Child = new TextBlock
-            {
-                Text = icon,
-                FontSize = 24,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                TextAlignment = TextAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            }
-        });
-        content.Children.Add(navIconHost);
-        content.Children.Add(new TextBlock
-        {
-            Text = title,
-            FontSize = 11,
-            Opacity = 0.9,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 72,
-            TextAlignment = TextAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Center
-        });
-
-        button.Content = content;
+        var button = WorkspaceControls.Navigation(icon, title);
         button.Click += async (_, _) =>
         {
             await SelectMenuIndexAsync(index);
@@ -6271,14 +5990,7 @@ internal sealed class GuestMainWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        content.Children.Add(new TextBlock
-        {
-            Text = icon,
-            FontSize = 18,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-
+        content.Children.Add(WorkspaceControls.Icon(icon));
         content.Children.Add(new TextBlock
         {
             Text = label,
@@ -6296,6 +6008,7 @@ internal sealed class GuestMainWindow : Window
             Background = Application.Current.Resources["SurfaceSoftBrush"] as Brush
         };
 
+        WorkspaceControls.StyleAction(button, label);
         if (onClick is not null)
         {
             button.Click += onClick;
@@ -6385,17 +6098,19 @@ internal sealed class GuestMainWindow : Window
             return;
         }
 
-        SetBrushColor(resources, "PageBackgroundBrush", isDark ? Color.FromArgb(0xFF, 0x14, 0x1A, 0x31) : Color.FromArgb(0xFF, 0xF3, 0xF7, 0xFD));
-        SetBrushColor(resources, "PanelBackgroundBrush", isDark ? Color.FromArgb(0xFF, 0x1A, 0x22, 0x40) : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
-        SetBrushColor(resources, "PanelBorderBrush", isDark ? Color.FromArgb(0xFF, 0x2A, 0x37, 0x60) : Color.FromArgb(0xFF, 0xC5, 0xD6, 0xEA));
-        SetBrushColor(resources, "TextPrimaryBrush", isDark ? Color.FromArgb(0xFF, 0xE8, 0xF0, 0xFF) : Color.FromArgb(0xFF, 0x0C, 0x21, 0x38));
-        SetBrushColor(resources, "TextMutedBrush", isDark ? Color.FromArgb(0xFF, 0x9E, 0xB4, 0xDA) : Color.FromArgb(0xFF, 0x2E, 0x4B, 0x69));
-        SetBrushColor(resources, "AccentBrush", isDark ? Color.FromArgb(0xFF, 0x6C, 0xC9, 0xFF) : Color.FromArgb(0xFF, 0x1F, 0x79, 0xCC));
-        SetBrushColor(resources, "AccentSoftBrush", isDark ? Color.FromArgb(0x3A, 0x7B, 0xC9, 0x66) : Color.FromArgb(0x26, 0x1F, 0x79, 0xCC));
-        SetBrushColor(resources, "AccentStrongBrush", isDark ? Color.FromArgb(0xFF, 0x8B, 0xD4, 0xFF) : Color.FromArgb(0xFF, 0x1F, 0x79, 0xCC));
-        SetBrushColor(resources, "SurfaceTopBrush", isDark ? Color.FromArgb(0xFF, 0x20, 0x29, 0x49) : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
-        SetBrushColor(resources, "SurfaceBottomBrush", isDark ? Color.FromArgb(0xFF, 0x17, 0x1F, 0x39) : Color.FromArgb(0xFF, 0xF6, 0xFA, 0xFF));
-        SetBrushColor(resources, "SurfaceSoftBrush", isDark ? Color.FromArgb(0xFF, 0x1D, 0x26, 0x45) : Color.FromArgb(0xFF, 0xF1, 0xF7, 0xFF));
+        SetBrushColor(resources, "PageBackgroundBrush", isDark ? Color.FromArgb(0xFF, 0x0C, 0x11, 0x1B) : Color.FromArgb(0xFF, 0xF0, 0xF4, 0xF8));
+        SetBrushColor(resources, "PanelBackgroundBrush", isDark ? Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E) : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+        SetBrushColor(resources, "PanelBorderBrush", isDark ? Color.FromArgb(0xFF, 0x30, 0x41, 0x57) : Color.FromArgb(0xFF, 0xCF, 0xD9, 0xE5));
+        SetBrushColor(resources, "TextPrimaryBrush", isDark ? Color.FromArgb(0xFF, 0xED, 0xF3, 0xFB) : Color.FromArgb(0xFF, 0x14, 0x24, 0x3B));
+        SetBrushColor(resources, "TextMutedBrush", isDark ? Color.FromArgb(0xFF, 0xA3, 0xB5, 0xCB) : Color.FromArgb(0xFF, 0x42, 0x5B, 0x75));
+        SetBrushColor(resources, "AccentBrush", isDark ? Color.FromArgb(0xFF, 0x58, 0xD6, 0xC1) : Color.FromArgb(0xFF, 0x00, 0x78, 0x6B));
+        SetBrushColor(resources, "AccentSoftBrush", isDark ? Color.FromArgb(0x26, 0x3B, 0xDC, 0xC0) : Color.FromArgb(0x18, 0x00, 0x8A, 0x77));
+        SetBrushColor(resources, "AccentStrongBrush", isDark ? Color.FromArgb(0xFF, 0x74, 0xE8, 0xD4) : Color.FromArgb(0xFF, 0x00, 0x6E, 0x62));
+        SetBrushColor(resources, "AccentTextBrush", isDark ? Color.FromArgb(0xFF, 0x09, 0x24, 0x21) : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+        SetBrushColor(resources, "SurfaceTopBrush", isDark ? Color.FromArgb(0xFF, 0x18, 0x24, 0x34) : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+        SetBrushColor(resources, "SurfaceBottomBrush", isDark ? Color.FromArgb(0xFF, 0x13, 0x1C, 0x2A) : Color.FromArgb(0xFF, 0xFB, 0xFC, 0xFE));
+        SetBrushColor(resources, "SurfaceSoftBrush", isDark ? Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D) : Color.FromArgb(0xFF, 0xF2, 0xF6, 0xFA));
+        SetBrushColor(resources, "ShadowSoftBrush", isDark ? Color.FromArgb(0x66, 0x06, 0x10, 0x1C) : Color.FromArgb(0x22, 0x14, 0x24, 0x3B));
     }
 
     private static void SetBrushColor(ResourceDictionary resources, string key, Color color)
@@ -6420,18 +6135,18 @@ internal sealed class GuestMainWindow : Window
 
             if (isDark)
             {
-                titleBar.BackgroundColor = Color.FromArgb(0xFF, 0x17, 0x1F, 0x3A);
+                titleBar.BackgroundColor = Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E);
                 titleBar.ForegroundColor = Color.FromArgb(0xFF, 0xE8, 0xF0, 0xFF);
-                titleBar.InactiveBackgroundColor = Color.FromArgb(0xFF, 0x14, 0x1A, 0x31);
+                titleBar.InactiveBackgroundColor = Color.FromArgb(0xFF, 0x0C, 0x11, 0x1B);
                 titleBar.InactiveForegroundColor = Color.FromArgb(0xFF, 0x98, 0xAE, 0xD3);
 
-                titleBar.ButtonBackgroundColor = Color.FromArgb(0xFF, 0x17, 0x1F, 0x3A);
+                titleBar.ButtonBackgroundColor = Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E);
                 titleBar.ButtonForegroundColor = Color.FromArgb(0xFF, 0xE8, 0xF0, 0xFF);
-                titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0xFF, 0x22, 0x2D, 0x51);
+                titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D);
                 titleBar.ButtonHoverForegroundColor = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
                 titleBar.ButtonPressedBackgroundColor = Color.FromArgb(0xFF, 0x2A, 0x36, 0x61);
                 titleBar.ButtonPressedForegroundColor = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
-                titleBar.ButtonInactiveBackgroundColor = Color.FromArgb(0xFF, 0x14, 0x1A, 0x31);
+                titleBar.ButtonInactiveBackgroundColor = Color.FromArgb(0xFF, 0x0C, 0x11, 0x1B);
                 titleBar.ButtonInactiveForegroundColor = Color.FromArgb(0xFF, 0x98, 0xAE, 0xD3);
             }
             else

@@ -17,6 +17,10 @@ public sealed class HostFeatureAvailability
 
 public sealed class UsbDeviceHostDescriptionEntry
 {
+    // Optional on bus aliases. Older peers only supply the description.
+    public string? HardwareIdentityKey { get; set; }
+    public string? DeviceIdentityKey { get; set; }
+
     public string DeviceKey { get; set; } = string.Empty;
 
     public string Description { get; set; } = string.Empty;

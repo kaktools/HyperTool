@@ -353,7 +353,7 @@ public sealed class HyperVControlChannel : IAsyncDisposable, IDisposable
             payload = requestPayload
         }, JsonOptions);
 
-        var responsePayload = await _hostIdentityConnection.SendAndReceiveLineAsync(wirePayload, cancellationToken);
+        var responsePayload = await _hostIdentityConnection.SendAndReceiveLineAsync(wirePayload, cancellationToken, allowReplay: command == GuestVmNetworkOverviewCommand);
         if (string.IsNullOrWhiteSpace(responsePayload))
         {
             return noResponseFactory();

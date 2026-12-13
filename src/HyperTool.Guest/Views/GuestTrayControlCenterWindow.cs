@@ -62,7 +62,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
         Title = "HyperTool Guest Control Center";
         ExtendsContentIntoTitleBar = false;
 
-        _windowRoot.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x0F, 0x19, 0x2D));
+        _windowRoot.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x0C, 0x11, 0x1B));
 
         BuildLayout();
         ConfigureWindowChrome();
@@ -81,14 +81,14 @@ internal sealed class GuestTrayControlCenterWindow : Window
     {
         _panelRoot.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
 
-        var panelBackground = isDark ? Color.FromArgb(0xF6, 0x0F, 0x19, 0x2D) : Color.FromArgb(0xF8, 0xF7, 0xFB, 0xFF);
-        var panelBorder = isDark ? Color.FromArgb(0xFF, 0x38, 0x55, 0x82) : Color.FromArgb(0xFF, 0xAD, 0xC3, 0xE6);
-        var cardBackground = isDark ? Color.FromArgb(0xFF, 0x19, 0x25, 0x41) : Color.FromArgb(0xFF, 0xFC, 0xFD, 0xFF);
-        var headerGradientStart = isDark ? Color.FromArgb(0xFF, 0x17, 0x24, 0x40) : Color.FromArgb(0xFF, 0xE8, 0xF1, 0xFF);
-        var headerGradientEnd = isDark ? Color.FromArgb(0xFF, 0x10, 0x1B, 0x31) : Color.FromArgb(0xFF, 0xD8, 0xE7, 0xFC);
-        var textPrimary = isDark ? Color.FromArgb(0xFF, 0xE8, 0xF1, 0xFF) : Color.FromArgb(0xFF, 0x1A, 0x2C, 0x48);
+        var panelBackground = isDark ? Color.FromArgb(0xFC, 0x0C, 0x11, 0x1B) : Color.FromArgb(0xFC, 0xF0, 0xF4, 0xF8);
+        var panelBorder = isDark ? Color.FromArgb(0xFF, 0x30, 0x41, 0x57) : Color.FromArgb(0xFF, 0xCF, 0xD9, 0xE5);
+        var cardBackground = isDark ? Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E) : Color.FromArgb(0xFF, 0xFC, 0xFD, 0xFF);
+        var headerGradientStart = isDark ? Color.FromArgb(0xFF, 0x17, 0x38, 0x37) : Color.FromArgb(0xFF, 0xE2, 0xF8, 0xF3);
+        var headerGradientEnd = isDark ? Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E) : Color.FromArgb(0xFF, 0xF2, 0xF6, 0xFA);
+        var textPrimary = isDark ? Color.FromArgb(0xFF, 0xE2, 0xF8, 0xF3) : Color.FromArgb(0xFF, 0x1A, 0x2C, 0x48);
         var textSecondary = isDark ? Color.FromArgb(0xFF, 0xB5, 0xC8, 0xE6) : Color.FromArgb(0xFF, 0x4E, 0x67, 0x8C);
-        var actionButtonBackground = isDark ? Color.FromArgb(0xFF, 0x2B, 0x3F, 0x66) : Color.FromArgb(0xFF, 0xE7, 0xF1, 0xFF);
+        var actionButtonBackground = isDark ? Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D) : Color.FromArgb(0xFF, 0xF2, 0xF6, 0xFA);
         var actionButtonForeground = isDark ? Color.FromArgb(0xFF, 0xE9, 0xF2, 0xFF) : Color.FromArgb(0xFF, 0x1A, 0x2E, 0x4C);
         var actionButtonBorder = isDark ? Color.FromArgb(0xFF, 0x5D, 0x85, 0xBC) : Color.FromArgb(0xFF, 0x9A, 0xB9, 0xE3);
 
@@ -462,7 +462,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
 
         _networkCard.CornerRadius = new CornerRadius(14);
         _networkCard.Padding = new Thickness(10);
-        _networkCard.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x19, 0x25, 0x41));
+        _networkCard.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E));
 
         var networkStack = new StackPanel { Spacing = 6 };
 
@@ -477,7 +477,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
             Opacity = 0.92
         });
 
-        _networkRefreshButton.Content = "⟳  Refresh";
+        _networkRefreshButton.Content = "⟳  Neu laden";
         _networkRefreshButton.MinWidth = 104;
         _networkRefreshButton.Height = 30;
         _networkRefreshButton.Style = CreateRoundedButtonStyle();
@@ -524,7 +524,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
 
         _usbCard.CornerRadius = new CornerRadius(14);
         _usbCard.Padding = new Thickness(12);
-        _usbCard.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x19, 0x25, 0x41));
+        _usbCard.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E));
 
         var usbStack = new StackPanel { Spacing = 8 };
 
@@ -553,7 +553,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
         usbActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         usbActions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        _refreshButton.Content = "⟳  Refresh";
+        _refreshButton.Content = "⟳  Neu laden";
         _refreshButton.Style = CreateActionButtonStyle();
         _refreshButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         _refreshButton.HorizontalContentAlignment = HorizontalAlignment.Center;
@@ -562,7 +562,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
         Grid.SetColumn(_refreshButton, 0);
         usbActions.Children.Add(_refreshButton);
 
-        _usbConnectButton.Content = "🔗  Connect";
+        _usbConnectButton.Content = "Verbinden";
         _usbConnectButton.Style = CreateActionButtonStyle();
         _usbConnectButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         _usbConnectButton.HorizontalContentAlignment = HorizontalAlignment.Center;
@@ -571,7 +571,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
         Grid.SetColumn(_usbConnectButton, 1);
         usbActions.Children.Add(_usbConnectButton);
 
-        _usbDisconnectButton.Content = "⏏  Disconnect";
+        _usbDisconnectButton.Content = "Trennen";
         _usbDisconnectButton.Style = CreateActionButtonStyle();
         _usbDisconnectButton.HorizontalAlignment = HorizontalAlignment.Stretch;
         _usbDisconnectButton.HorizontalContentAlignment = HorizontalAlignment.Center;

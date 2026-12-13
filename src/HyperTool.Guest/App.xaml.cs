@@ -26,7 +26,7 @@ namespace HyperTool.Guest;
 
 public sealed partial class App : Application
 {
-    private const string CurrentGuestWhatsNewNoticeVersion = "2026-12-v272-release";
+    private const string CurrentGuestWhatsNewNoticeVersion = "v3.0.1";
     private const int GuestSessionEndingCleanupTimeoutSeconds = 22;
     private const int GuestSessionEndingDisconnectPipelineTimeoutSeconds = 12;
     private const int GuestSessionEndingDisconnectDrainSeconds = 6;
@@ -111,7 +111,6 @@ public sealed partial class App : Application
     private int _usbShutdownDisconnectStarted;
     private int _sessionEndingShutdownBlockActive;
     private int _usbShutdownDisconnectDrainStarted;
-    private bool _startupDeferredTasksCompleted;
     private bool _startupUsbCatalogLoadedFromHost;
     private int _startupAutoConnectKickoffStarted;
 
@@ -164,16 +163,26 @@ public sealed partial class App : Application
         "SurfaceSoftBrush"
     ];
 
-    private readonly List<UsbIpDeviceInfo> _usbDevices = [];
+    // Publish complete catalogs so tray, window and background readers never see a partial rebuild.
+    private IReadOnlyList<UsbIpDeviceInfo> _usbCatalog = [];
+    private IReadOnlyList<UsbIpDeviceInfo> _usbDevices
+    {
+        get => Volatile.Read(ref _usbCatalog);
+        set => Volatile.Write(ref _usbCatalog, value);
+    }
+    private readonly object _usbIdentitySync = new();
+    private volatile bool _usbRecoveryPending;
     private readonly ConcurrentDictionary<string, UsbDeviceMetadataEntry> _hostUsbMetadataByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _hostUsbDescriptionsByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, UsbDeviceAttachmentEntry> _hostUsbAttachmentsByBusId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, UsbDeviceHostDescriptionEntry> _hostHardwareByBus = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _hostUsbSharedPersistedGuidByBusId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _usbRetriedProfiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _usbAutoConnectBackoffUntilUtc = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTimeOffset> _usbAutoConnectCooldownAfterDisconnectUntilUtc = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _usbAutoConnectCooldownAfterDisconnectUntilUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _usbHeartbeatLastSentByBusId = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _usbConnectionEventAckLastSentByKey = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTimeOffset> _usbLastAttachSuccessUtcByBusId = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _usbLastAttachSuccessUtcByBusId = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _usbConnectGateByBusId = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _usbDetachHintSuppressionUntilUtcByBusId = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _usbManualDisconnectPendingByBusId = new(StringComparer.OrdinalIgnoreCase);
@@ -1755,10 +1764,10 @@ public sealed partial class App : Application
                 $"Neue Version erkannt: {currentVersion}",
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
-                "Wichtige Hinweise:",
-                "- Windows-Shutdown wurde für Host+Guest gehärtet: USB-Disconnect startet früher und läuft mit erweitertem Zeitbudget.",
-                "- SessionEnding wartet jetzt länger auf den letzten Detach-Lauf, damit Geräte nach dem Shutdown wieder schneller in anderen VMs attachbar sind.",
-                "- Shutdown-Cleanup bleibt im Safe-Mode und vermeidet späte Runtime-/Service-Aufrufe, um Fehler beim Herunterfahren zu reduzieren."
+                "Neu in HyperTool 3.0.1",
+                "• Auto-Connect berücksichtigt bereits freigegebene USB-Geräte und prüft nach Verbindungsabbrüchen erneut.",
+                "• Beim Umstecken bleibt das Hardwareprofil erhalten. Alte Profile mit reiner Bus-ID bitte einmal neu aktivieren.",
+                "• Strg + K findet Geräte, Freigaben und den Verbindungstest."
             });
 
             var dialog = new ContentDialog
@@ -1983,6 +1992,22 @@ public sealed partial class App : Application
 
         await EnsureStartupUsbListInitializedAsync();
 
+        if (IsUsbFeatureEnabled()
+            && HasConfiguredUsbAutoConnect()
+            && Interlocked.Exchange(ref _startupAutoConnectKickoffStarted, 1) == 0)
+        {
+            GuestLogger.Debug("startup.usb_autoconnect.kickoff", "Auto-Connect-Abgleich nach dem Start wird ausgelöst.");
+
+            SafeFireAndForget.Run(
+                RefreshUsbDevicesAsync(
+                    reason: RefreshReason.Manual,
+                    emitLogs: false,
+                    bypassRateLimit: true,
+                    forceHostIdentityRefresh: true,
+                    trigger: "startup-autoconnect-after-catalog"),
+                operation: "startup-usb-autoconnect-kickoff");
+        }
+
         try
         {
             if (ShouldRefreshHostIdentityInBackground())
@@ -2008,24 +2033,6 @@ public sealed partial class App : Application
         catch (Exception ex)
         {
             GuestLogger.Warn("startup.updatecheck_failed", ex.Message);
-        }
-
-        _startupDeferredTasksCompleted = true;
-
-        if (_startupUsbCatalogLoadedFromHost
-            && HasConfiguredUsbAutoConnect()
-            && Interlocked.Exchange(ref _startupAutoConnectKickoffStarted, 1) == 0)
-        {
-            GuestLogger.Debug("startup.usb_autoconnect.kickoff", "Startup USB-Katalog ist bereit. Auto-Connect-Refresh wird nachgelagert gestartet.");
-
-            SafeFireAndForget.Run(
-                RefreshUsbDevicesAsync(
-                    reason: RefreshReason.Manual,
-                    emitLogs: false,
-                    bypassRateLimit: true,
-                    forceHostIdentityRefresh: true,
-                    trigger: "startup-autoconnect-after-catalog"),
-                operation: "startup-usb-autoconnect-kickoff");
         }
 
         GuestLogger.Debug("startup.deferred.done", "Verzögerte Hintergrundaufgaben abgeschlossen.");
@@ -3900,6 +3907,10 @@ public sealed partial class App : Application
                         current.FirstRequestedAtUtc,
                         current.LastRequestedAtUtc);
                 }
+                catch (Exception ex)
+                {
+                    GuestLogger.Warn("usb.refresh.request_failed", ex.Message, new { current.Trigger, current.Reason });
+                }
                 finally
                 {
                     _lastUsbRefreshCompletedUtc = DateTimeOffset.UtcNow;
@@ -3994,7 +4005,7 @@ public sealed partial class App : Application
         {
             if (_usbDevices.Count > 0)
             {
-                _usbDevices.Clear();
+                _usbDevices = [];
                 UpdateUsbViews();
             }
 
@@ -4007,6 +4018,18 @@ public sealed partial class App : Application
         }
 
         var useHyperVSocket = _config?.Usb?.UseHyperVSocket != false;
+
+        var policyChecked = false;
+        if (useHyperVSocket && _config?.Usb?.HostFeatureEnabled == false && forceHostIdentityRefresh)
+        {
+            var identity = await TryFetchHostIdentityWithTimeoutAsync(true, UsbHostIdentityFastTimeout, CancellationToken.None);
+            if (identity is null) ScheduleUsbCatalogRecovery(trigger);
+            if (identity is not null)
+            {
+                ApplyHostIdentityToConfig(identity, persistConfig: false);
+                policyChecked = true;
+            }
+        }
 
         if (useHyperVSocket && _config?.Usb?.HostFeatureEnabled == false)
         {
@@ -4025,7 +4048,7 @@ public sealed partial class App : Application
 
             if (_usbDevices.Count > 0)
             {
-                _usbDevices.Clear();
+                _usbDevices = [];
                 UpdateUsbViews();
             }
 
@@ -4054,7 +4077,7 @@ public sealed partial class App : Application
 
             if (_usbDevices.Count > 0)
             {
-                _usbDevices.Clear();
+                _usbDevices = [];
                 UpdateUsbViews();
             }
 
@@ -4074,7 +4097,7 @@ public sealed partial class App : Application
         var stopwatch = Stopwatch.StartNew();
         var hostResolution = ResolveUsbHostAddressDiagnostics();
         var nonDestructiveCatalogRefresh = reason == RefreshReason.PushNotification;
-        var startupCatalogFastPath = string.Equals(trigger, "startup-initial-usb-list", StringComparison.OrdinalIgnoreCase);
+        var startupCatalogFastPath = !forceHostIdentityRefresh && string.Equals(trigger, "startup-initial-usb-list", StringComparison.OrdinalIgnoreCase);
 
         if (emitLogs)
         {
@@ -4105,9 +4128,9 @@ public sealed partial class App : Application
             var fallbackToIpUsed = false;
             string? fallbackHostAddress = null;
 
-            var hostIdentityFetchedDuringRefresh = false;
+            var hostIdentityFetchedDuringRefresh = policyChecked;
 
-            if (!startupCatalogFastPath
+            if (!policyChecked && !startupCatalogFastPath
                 && useHyperVSocket
                 && useRemoteHostList
                 && (emitLogs
@@ -4139,6 +4162,13 @@ public sealed partial class App : Application
                 catch
                 {
                 }
+            }
+
+            if (useHyperVSocket && _config?.Usb?.HostFeatureEnabled == false)
+            {
+                _usbDevices = [];
+                UpdateUsbViews();
+                return _usbDevices;
             }
 
             if (useRemoteHostList)
@@ -4246,31 +4276,20 @@ public sealed partial class App : Application
                 await CleanupDanglingGuestAttachmentsAsync(transportList, effectiveHostAddress!);
             }
 
-            var allowAutoConnectDuringNonDestructiveRefresh = nonDestructiveCatalogRefresh
-                && reason == RefreshReason.PushNotification
-                && string.Equals(trigger, "push-share-changed-aggressive", StringComparison.OrdinalIgnoreCase);
-            var deferAutoConnectForStartupFastPath = startupCatalogFastPath
-                && !forceHostIdentityRefresh;
-
             var autoConnectApplied = 0;
-            if (!deferAutoConnectForStartupFastPath
-                && (!nonDestructiveCatalogRefresh || allowAutoConnectDuringNonDestructiveRefresh)
-                && ShouldApplyUsbAutoConnectForRefresh(reason, trigger))
+            var missingPolicy = useHyperVSocket && forceHostIdentityRefresh && !hostIdentityFetchedDuringRefresh;
+            if (missingPolicy) ScheduleUsbCatalogRecovery(trigger);
+            else if (hostIdentityFetchedDuringRefresh) _usbRecoveryPending = false;
+            if (!missingPolicy && !_isExitRequested && IsUsbFeatureEnabled() && HasConfiguredUsbAutoConnect()
+                && UsbAutoConnectPolicy.ShouldReconcile(reason, startupCatalogFastPath, forceHostIdentityRefresh,
+                    effectiveRemoteList, _config?.Usb?.HostFeatureEnabled != false))
             {
                 autoConnectApplied = await ApplyUsbAutoConnectAsync(list);
                 if (autoConnectApplied > 0)
                 {
                     await Task.Delay(260);
 
-                    if (effectiveRemoteList)
-                    {
-                        transportList = await _usbService.GetRemoteDevicesAsync(effectiveHostAddress!, CancellationToken.None);
-                    }
-                    else
-                    {
-                        transportList = await _usbService.GetDevicesAsync(CancellationToken.None);
-                    }
-
+                    transportList = await GetRemoteUsbDevicesWithTimeoutAsync(effectiveHostAddress!, CancellationToken.None);
                     list = MergeHostIdentityOnlyUsbDevices(transportList);
                 }
             }
@@ -4381,8 +4400,7 @@ public sealed partial class App : Application
 
             if (hasUsbListChanged)
             {
-                _usbDevices.Clear();
-                _usbDevices.AddRange(list);
+                _usbDevices = list;
             }
 
             var selectedBusIdChanged = false;
@@ -4479,6 +4497,7 @@ public sealed partial class App : Application
                 MarkHyperVDataPathFailure();
             }
 
+            if (forceHostIdentityRefresh) ScheduleUsbCatalogRecovery(trigger);
             GuestLogger.Warn("usb.refresh.failed", ex.Message, new
             {
                 operationId,
@@ -4613,6 +4632,8 @@ public sealed partial class App : Application
             if (!string.Equals(left.BusId, right.BusId, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(left.Description, right.Description, StringComparison.Ordinal)
                 || !string.Equals(left.HardwareId, right.HardwareId, StringComparison.Ordinal)
+                || !string.Equals(left.HardwareIdentityKey, right.HardwareIdentityKey, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(left.DeviceIdentityKey, right.DeviceIdentityKey, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(left.InstanceId, right.InstanceId, StringComparison.Ordinal)
                 || !string.Equals(left.PersistedGuid, right.PersistedGuid, StringComparison.OrdinalIgnoreCase)
                 || left.IsConnected != right.IsConnected
@@ -4801,7 +4822,7 @@ public sealed partial class App : Application
         });
     }
 
-    private async Task<int> ConnectUsbAsync(string busId, bool skipCachedAttachedCheck = false)
+    private async Task<int> ConnectUsbAsync(string busId, UsbIpDeviceInfo? autoTarget = null)
     {
         var useHyperVSocket = _config?.Usb?.UseHyperVSocket != false;
         if (useHyperVSocket && _config?.Usb?.HostFeatureEnabled == false)
@@ -4860,7 +4881,7 @@ public sealed partial class App : Application
         var connectToken = connectTimeoutCts.Token;
         var hostResolution = ResolveUsbHostAddressDiagnostics();
         ApplyUsbTransportResolution(hostResolution);
-        var beforeDevice = FindUsbByBusId(busId);
+        var beforeDevice = autoTarget ?? FindUsbByBusId(busId);
 
         if (beforeDevice?.IsGuestConnectionBlocked == true)
         {
@@ -4872,7 +4893,7 @@ public sealed partial class App : Application
             return 1;
         }
 
-        if (!skipCachedAttachedCheck && IsGuestLocalAttachedDevice(beforeDevice))
+        if (autoTarget is null && IsGuestLocalAttachedDevice(beforeDevice))
         {
             _selectedUsbBusId = busId;
             await TrySendUsbConnectionEventAckAsync(busId, "usb-heartbeat", CancellationToken.None);
@@ -4917,13 +4938,17 @@ public sealed partial class App : Application
         {
             try
             {
-                shouldRequestHostShare = !await IsUsbDeviceSharedOnHostTransportAsync(
-                    busId,
-                    hostResolution.ResolvedIpv4,
-                    connectToken);
+                var exported = await FindExportedDeviceAsync(busId, hostResolution.ResolvedIpv4, connectToken);
+                if (autoTarget is not null && exported is not null
+                    && (exported.IsAttached || !UsbAutoConnectPolicy.Compatible(autoTarget, exported)))
+                {
+                    return -1;
+                }
+                shouldRequestHostShare = exported is null;
             }
             catch
             {
+                if (autoTarget is not null) return 1;
                 // Fallback to the last known local state when host transport probing is transiently unavailable.
                 shouldRequestHostShare = beforeDevice is null || !beforeDevice.IsShared;
             }
@@ -4996,10 +5021,13 @@ public sealed partial class App : Application
 
             try
             {
-                await WaitForUsbSharedOnHostTransportAsync(busId, hostResolution.ResolvedIpv4, connectToken);
+                var shared = await WaitForUsbSharedOnHostTransportAsync(busId, hostResolution.ResolvedIpv4, connectToken);
+                if (autoTarget is not null && (shared is null || shared.IsAttached
+                    || !UsbAutoConnectPolicy.Compatible(autoTarget, shared))) return 1;
             }
             catch
             {
+                if (autoTarget is not null) return 1;
             }
 
             try
@@ -5011,8 +5039,14 @@ public sealed partial class App : Application
             }
         }
 
+        bool MayAttach() => !_isExitRequested && IsUsbFeatureEnabled() && _config?.Usb?.HostFeatureEnabled != false
+            && (autoTarget is null || (UsbAutoConnectPolicy.IsConfigured(
+                _config?.Usb?.AutoConnectDeviceKeys ?? [], [autoTarget], autoTarget)
+                && !_usbManualDisconnectPendingByBusId.ContainsKey(busId)));
+
         try
         {
+            if (!MayAttach()) return -1;
             await _usbService.AttachToHostAsync(busId, hostResolution.ResolvedIpv4, connectToken);
             _selectedUsbBusId = busId;
             MarkUsbAttachSuccess(busId);
@@ -5059,8 +5093,10 @@ public sealed partial class App : Application
             {
                 try
                 {
-                    await WaitForUsbSharedOnHostTransportAsync(busId, hostResolution.ResolvedIpv4, connectToken);
                     await Task.Delay(380, connectToken);
+                    var shared = await WaitForUsbSharedOnHostTransportAsync(busId, hostResolution.ResolvedIpv4, connectToken);
+                    if (autoTarget is not null && (shared is null || shared.IsAttached
+                        || !UsbAutoConnectPolicy.Compatible(autoTarget, shared) || !MayAttach())) return 1;
                     await _usbService.AttachToHostAsync(busId, hostResolution.ResolvedIpv4, connectToken);
 
                     _selectedUsbBusId = busId;
@@ -5116,7 +5152,8 @@ public sealed partial class App : Application
                 }
 
                 var currentDevice = FindUsbByBusId(busId);
-                if (IsGuestLocalAttachedDevice(currentDevice))
+                // The refresh queued by Auto-Connect cannot finish until this call returns.
+                if (autoTarget is null && IsGuestLocalAttachedDevice(currentDevice))
                 {
                     await TrySendUsbConnectionEventAckAsync(busId, "usb-heartbeat", CancellationToken.None);
 
@@ -5193,7 +5230,7 @@ public sealed partial class App : Application
 
             }
 
-            if (ShouldRetryUsbAttach(ex)
+            if (autoTarget is null && ShouldRetryUsbAttach(ex)
                 && !string.Equals(hostResolution.Source, "hyperv-socket", StringComparison.OrdinalIgnoreCase))
             {
                 try
@@ -5267,6 +5304,12 @@ public sealed partial class App : Application
                 {
                     try
                     {
+                        if (autoTarget is not null)
+                        {
+                            var fallback = await FindExportedDeviceAsync(busId, ipFallbackResolution.ResolvedIpv4, connectToken);
+                            if (fallback is null || fallback.IsAttached || !MayAttach()
+                                || !UsbAutoConnectPolicy.Compatible(autoTarget, fallback)) return 1;
+                        }
                         await _usbService.AttachToHostAsync(busId, ipFallbackResolution.ResolvedIpv4, connectToken);
                         _selectedUsbBusId = busId;
                         MarkUsbAttachSuccess(busId);
@@ -5465,38 +5508,23 @@ public sealed partial class App : Application
             || code.Equals("bind_failed", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task<bool> IsUsbDeviceSharedOnHostTransportAsync(string busId, string hostAddress, CancellationToken cancellationToken)
+    private async Task<UsbIpDeviceInfo?> FindExportedDeviceAsync(string busId, string hostAddress, CancellationToken token)
     {
-        var normalizedBusId = (busId ?? string.Empty).Trim();
-        var normalizedHostAddress = (hostAddress ?? string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(normalizedBusId) || string.IsNullOrWhiteSpace(normalizedHostAddress))
-        {
-            return false;
-        }
-
-        var remoteDevices = await GetRemoteUsbDevicesWithTimeoutAsync(normalizedHostAddress, cancellationToken);
-        var match = remoteDevices.FirstOrDefault(device =>
-            string.Equals((device.BusId ?? string.Empty).Trim(), normalizedBusId, StringComparison.OrdinalIgnoreCase));
-
-        return match is not null && (match.IsShared || match.IsAttached);
+        // usbip list -r already lists exports. It does not carry usbipd's persisted GUID.
+        var remote = await GetRemoteUsbDevicesWithTimeoutAsync(hostAddress, token);
+        return remote.FirstOrDefault(device =>
+            string.Equals(device.BusId?.Trim(), busId, StringComparison.OrdinalIgnoreCase));
     }
 
-    private async Task WaitForUsbSharedOnHostTransportAsync(string busId, string hostAddress, CancellationToken cancellationToken)
+    private async Task<UsbIpDeviceInfo?> WaitForUsbSharedOnHostTransportAsync(string busId, string hostAddress, CancellationToken token)
     {
-        if (await IsUsbDeviceSharedOnHostTransportAsync(busId, hostAddress, cancellationToken))
+        foreach (var delay in new[] { 0, 180, 320, 520, 800, 1150 })
         {
-            return;
+            await Task.Delay(delay, token);
+            var exported = await FindExportedDeviceAsync(busId, hostAddress, token);
+            if (exported is not null) return exported;
         }
-
-        var delaysMs = new[] { 180, 320, 520, 800, 1150 };
-        foreach (var delayMs in delaysMs)
-        {
-            await Task.Delay(delayMs, cancellationToken);
-            if (await IsUsbDeviceSharedOnHostTransportAsync(busId, hostAddress, cancellationToken))
-            {
-                return;
-            }
-        }
+        return null;
     }
 
     private static bool ShouldRetryAttachAfterHostShare(Exception exception)
@@ -5578,7 +5606,7 @@ public sealed partial class App : Application
             return;
         }
 
-        _usbLastAttachSuccessUtcByBusId.Remove(normalizedBusId);
+        _usbLastAttachSuccessUtcByBusId.TryRemove(normalizedBusId, out _);
         _usbPotentialLocalDetachStateByBusId.Remove(normalizedBusId);
         _usbAlreadyExportedNotAttachedStateByBusId.Remove(normalizedBusId);
         _usbDetachHintSuppressionUntilUtcByBusId[normalizedBusId] = DateTimeOffset.UtcNow.AddSeconds(GuestLocalDetachHintSuppressionSeconds);
@@ -5668,7 +5696,7 @@ public sealed partial class App : Application
         var suppressionWindow = TimeSpan.FromSeconds(GuestAutoDisconnectSuppressionSecondsAfterAttach);
         if (elapsed >= suppressionWindow)
         {
-            _usbLastAttachSuccessUtcByBusId.Remove(normalizedBusId);
+            _usbLastAttachSuccessUtcByBusId.TryRemove(normalizedBusId, out _);
             return false;
         }
 
@@ -6469,7 +6497,7 @@ public sealed partial class App : Application
             return false;
         }
 
-        return IsConfiguredAutoConnectForDevice(keySet, _usbDevices, device);
+        return UsbAutoConnectPolicy.IsConfigured(keySet, _usbDevices, device);
     }
 
     private async Task DisableUsbAutoConnectForDeviceAsync(UsbIpDeviceInfo device)
@@ -6486,25 +6514,7 @@ public sealed partial class App : Application
             return;
         }
 
-        var key = BuildUsbAutoConnectKey(device);
-        var baseKey = BuildUsbAutoConnectBaseKey(device);
-        var changed = keys.RemoveAll(existing =>
-                string.Equals(existing, key, StringComparison.OrdinalIgnoreCase)
-                || (!string.IsNullOrWhiteSpace(baseKey)
-                    && (string.Equals(existing, baseKey, StringComparison.OrdinalIgnoreCase)
-                        || existing.StartsWith(baseKey + "|meta:", StringComparison.OrdinalIgnoreCase)))) > 0;
-
-        if (!changed)
-        {
-            return;
-        }
-
-        _config.Usb.AutoConnectDeviceKeys = keys
-            .Where(static entry => !string.IsNullOrWhiteSpace(entry))
-            .Select(static entry => entry.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
+        _config.Usb.AutoConnectDeviceKeys = UsbAutoConnectPolicy.Update(keys, device, enabled: false);
         await SaveConfigAsync(_config);
     }
 
@@ -6957,11 +6967,13 @@ public sealed partial class App : Application
 
     private void StartUsbChangeNotificationSubscriber()
     {
+        if (_usbChangeNotificationSubscriberTask is { IsCompleted: false }) return;
         StopUsbChangeNotificationSubscriber();
 
         var cts = new CancellationTokenSource();
         _usbChangeNotificationSubscriberCts = cts;
-        _usbChangeNotificationSubscriberTask = Task.Run(() => RunUsbChangeNotificationSubscriberAsync(cts.Token));
+        var lifetime = cts.Token;
+        _usbChangeNotificationSubscriberTask = Task.Run(() => RunUsbChangeNotificationSubscriberAsync(lifetime));
     }
 
     private void StopUsbChangeNotificationSubscriber()
@@ -6978,16 +6990,9 @@ public sealed partial class App : Application
         _usbChangeNotificationSubscriberCts = null;
         _usbChangeNotificationSubscriberTask = null;
 
-        try
-        {
-            _usbPushFollowUpRefreshCts?.Cancel();
-        }
-        catch
-        {
-        }
-
-        _usbPushFollowUpRefreshCts?.Dispose();
-        _usbPushFollowUpRefreshCts = null;
+        var pending = Interlocked.Exchange(ref _usbPushFollowUpRefreshCts, null);
+        pending?.Cancel();
+        pending?.Dispose();
     }
 
     private async Task RunUsbChangeNotificationSubscriberAsync(CancellationToken cancellationToken)
@@ -7002,7 +7007,7 @@ public sealed partial class App : Application
                     cancellationToken,
                     onConnected: TriggerUsbRefreshForPushSubscriberConnected);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return;
             }
@@ -7037,6 +7042,7 @@ public sealed partial class App : Application
         var now = DateTimeOffset.UtcNow;
         if ((now - _lastUsbPushSubscriberConnectRefreshUtc) < UsbPushSubscriberConnectRefreshMinInterval)
         {
+            if (HasConfiguredUsbAutoConnect()) ScheduleUsbPushFollowUpRefresh();
             return;
         }
 
@@ -7095,7 +7101,6 @@ public sealed partial class App : Application
         var aggressiveBackgroundMode = false;
         var hasTransportCriticalContext = false;
         var hasUiVisibleContext = false;
-        var hasAttachedDevice = false;
         var hasAutoConnectProfile = false;
 
         await _usbRefreshGate.WaitAsync();
@@ -7104,9 +7109,9 @@ public sealed partial class App : Application
             aggressiveBackgroundMode = IsUsbBackgroundOperationsEnabled();
             hasTransportCriticalContext = HasActiveUsbCommunicationContext();
             hasUiVisibleContext = IsUsbUiVisibleContext();
-            hasAttachedDevice = HasAttachedUsbDevice();
             hasAutoConnectProfile = HasConfiguredUsbAutoConnect();
 
+            if (_isExitRequested || !IsUsbFeatureEnabled()) return;
             ApplyUsbPushCatalogSnapshot(notification, eventId);
         }
         finally
@@ -7127,7 +7132,8 @@ public sealed partial class App : Application
             return;
         }
 
-        if (!hasTransportCriticalContext)
+        if (!hasTransportCriticalContext && _config?.Usb?.HostFeatureEnabled != false
+            && notification.HasCatalogSnapshot && notification.HostDevices.Count > 0)
         {
             GuestLogger.Debug("usb.push.share_changed.snapshot_only", "Host-Push wurde direkt als Guest-Katalog übernommen; zusätzlicher Transport-Refresh ist ohne aktiven USB-Kontext nicht erforderlich.", new
             {
@@ -7140,20 +7146,9 @@ public sealed partial class App : Application
             return;
         }
 
-        if (hasAttachedDevice && !hasAutoConnectProfile)
-        {
-            GuestLogger.Debug("usb.push.share_changed.snapshot_only_attached", "Push-Snapshot wurde angewendet; Transport-Refresh bei lokal attached Gerät ohne Auto-Connect-Profil ausgelassen.", new
-            {
-                eventId,
-                aggressiveBackgroundMode,
-                hasTransportCriticalContext,
-                hasUiVisibleContext,
-                hasAttachedDevice,
-                hasAutoConnectProfile,
-                resultingCount = _usbDevices.Count
-            });
-            return;
-        }
+        // Also reconcile attachments without profiles. A snapshot alone cannot tell
+        // whether usbip has already detached the local port.
+        ScheduleUsbPushFollowUpRefresh();
 
         var minRefreshInterval = aggressiveBackgroundMode && hasTransportCriticalContext
             ? UsbPushRefreshMinInterval
@@ -7175,7 +7170,8 @@ public sealed partial class App : Application
             resultingCount = _usbDevices.Count
         });
 
-        var forceHostIdentityRefresh = hasAutoConnectProfile;
+        var forceHostIdentityRefresh = hasAutoConnectProfile || _config?.Usb?.HostFeatureEnabled == false
+            || notification.HostDevices.Count == 0;
         var trigger = forceHostIdentityRefresh ? "push-share-changed-aggressive" : "push-share-changed-lightweight";
 
         _ = RefreshUsbDevicesAsync(
@@ -7185,10 +7181,6 @@ public sealed partial class App : Application
             forceHostIdentityRefresh: forceHostIdentityRefresh,
             trigger: trigger);
 
-        if (forceHostIdentityRefresh && HasConfiguredUsbAutoConnect())
-        {
-            ScheduleUsbPushFollowUpRefresh();
-        }
     }
 
     private void ApplyUsbPushCatalogSnapshot(UsbChangeNotificationEnvelope? notification, string? eventId)
@@ -7214,11 +7206,12 @@ public sealed partial class App : Application
 
         foreach (var device in nextDevices)
         {
-            ApplyHostUsbMetadata(device);
-            if (localAttachedByBusId.TryGetValue(device.BusId.Trim(), out var localAttachedDevice))
+            // The pushed catalog already includes current names, permissions and shares.
+            // Do not overwrite them with the previous host identity cache.
+            if (localAttachedByBusId.Remove(device.BusId.Trim(), out var localAttachedDevice)
+                && UsbAutoConnectPolicy.Compatible(device, localAttachedDevice))
             {
                 OverlayGuestLocalAttachmentState(device, localAttachedDevice);
-                localAttachedByBusId.Remove(device.BusId.Trim());
             }
         }
 
@@ -7234,8 +7227,7 @@ public sealed partial class App : Application
 
         if (hasUsbListChanged)
         {
-            _usbDevices.Clear();
-            _usbDevices.AddRange(filteredDevices);
+            _usbDevices = filteredDevices;
         }
 
         if (!string.IsNullOrWhiteSpace(_selectedUsbBusId)
@@ -7276,9 +7268,8 @@ public sealed partial class App : Application
         // For guest rendering we keep only catalog/share identity and recompute attachment via guest-local
         // state plus host attachment hints.
         normalized.InstanceId = string.Empty;
+        normalized.IsAttachedByOtherGuest = source.IsAttached || source.IsAttachedByOtherGuest;
         normalized.ClientIpAddress = string.Empty;
-        normalized.AttachedGuestComputerName = string.Empty;
-        normalized.IsAttachedByOtherGuest = false;
         normalized.IsAttachedInCurrentGuest = false;
 
         return normalized;
@@ -7334,17 +7325,11 @@ public sealed partial class App : Application
 
     private void ScheduleUsbPushFollowUpRefresh()
     {
-        try
-        {
-            _usbPushFollowUpRefreshCts?.Cancel();
-        }
-        catch
-        {
-        }
-
-        _usbPushFollowUpRefreshCts?.Dispose();
-        _usbPushFollowUpRefreshCts = new CancellationTokenSource();
-        var token = _usbPushFollowUpRefreshCts.Token;
+        var next = new CancellationTokenSource();
+        var token = next.Token;
+        var previous = Interlocked.Exchange(ref _usbPushFollowUpRefreshCts, next);
+        previous?.Cancel();
+        previous?.Dispose();
 
         _ = Task.Run(async () =>
         {
@@ -7352,6 +7337,7 @@ public sealed partial class App : Application
             {
                 // Delayed second pass to catch host-side detach/unshare propagation.
                 await Task.Delay(TimeSpan.FromSeconds(3), token);
+                if (token.IsCancellationRequested || _isExitRequested || !IsUsbFeatureEnabled()) return;
                 await RefreshUsbDevicesAsync(reason: RefreshReason.PushNotification, emitLogs: false, bypassRateLimit: true, forceHostIdentityRefresh: true, trigger: "push-followup-refresh");
             }
             catch (OperationCanceledException)
@@ -8018,135 +8004,23 @@ public sealed partial class App : Application
             changed = true;
         }
 
-        _hostUsbMetadataByKey.Clear();
-        _hostUsbDescriptionsByKey.Clear();
-        _hostUsbAttachmentsByBusId.Clear();
-        _hostUsbSharedPersistedGuidByBusId.Clear();
-        foreach (var entry in identity.Features?.UsbDeviceMetadata ?? [])
+        bool usbVisualChanged;
+        lock (_usbIdentitySync)
         {
-            if (entry is null)
+            ReplaceUsbIdentityCache(identity);
+            var original = _usbDevices;
+            var updated = original.Select(CloneUsbDevice).ToArray();
+            foreach (var device in updated) ApplyHostUsbMetadataCore(device);
+            var filtered = FilterBlockedUsbDevices(updated);
+            usbVisualChanged = !UsbDeviceListsMatch(original, filtered);
+            if (usbVisualChanged)
             {
-                continue;
-            }
-
-            var key = (entry.DeviceKey ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(key))
-            {
-                continue;
-            }
-
-            var customName = (entry.CustomName ?? string.Empty).Trim();
-            var comment = (entry.Comment ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(customName) && string.IsNullOrWhiteSpace(comment) && !entry.BlockInGuest)
-            {
-                continue;
-            }
-
-            _hostUsbMetadataByKey[key] = new UsbDeviceMetadataEntry
-            {
-                DeviceKey = key,
-                CustomName = customName,
-                Comment = comment,
-                BlockInGuest = entry.BlockInGuest
-            };
-        }
-
-        foreach (var entry in identity.Features?.UsbDeviceDescriptions ?? [])
-        {
-            if (entry is null)
-            {
-                continue;
-            }
-
-            var key = (entry.DeviceKey ?? string.Empty).Trim();
-            var description = (entry.Description ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(description))
-            {
-                continue;
-            }
-
-            _hostUsbDescriptionsByKey[key] = description;
-        }
-
-        foreach (var entry in identity.Features?.UsbDeviceAttachments ?? [])
-        {
-            if (entry is null)
-            {
-                continue;
-            }
-
-            var busId = (entry.BusId ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(busId))
-            {
-                continue;
-            }
-
-            _hostUsbAttachmentsByBusId[busId] = new UsbDeviceAttachmentEntry
-            {
-                BusId = busId,
-                GuestComputerName = (entry.GuestComputerName ?? string.Empty).Trim(),
-                SourceVmId = (entry.SourceVmId ?? string.Empty).Trim(),
-                GuestVmName = (entry.GuestVmName ?? string.Empty).Trim(),
-                ClientIpAddress = (entry.ClientIpAddress ?? string.Empty).Trim()
-            };
-        }
-
-        foreach (var entry in identity.Features?.UsbDeviceShares ?? [])
-        {
-            if (entry is null)
-            {
-                continue;
-            }
-
-            var busId = (entry.BusId ?? string.Empty).Trim();
-            if (string.IsNullOrWhiteSpace(busId))
-            {
-                continue;
-            }
-
-            _hostUsbSharedPersistedGuidByBusId[busId] = (entry.PersistedGuid ?? string.Empty).Trim();
-        }
-
-        var usbVisualChanged = false;
-        foreach (var usb in _usbDevices)
-        {
-            var beforeDescription = usb.Description;
-            var beforeCustomName = usb.CustomName;
-            var beforeCustomComment = usb.CustomComment;
-            var beforeIdentityKey = usb.DeviceIdentityKey;
-            var beforeAttachedGuest = usb.AttachedGuestComputerName;
-            var beforeClientIp = usb.ClientIpAddress;
-            var beforeGuestBlocked = usb.IsGuestConnectionBlocked;
-
-            ApplyHostUsbMetadata(usb);
-
-            if (!string.Equals(beforeDescription, usb.Description, StringComparison.Ordinal)
-                || !string.Equals(beforeCustomName, usb.CustomName, StringComparison.Ordinal)
-                || !string.Equals(beforeCustomComment, usb.CustomComment, StringComparison.Ordinal)
-                || !string.Equals(beforeIdentityKey, usb.DeviceIdentityKey, StringComparison.OrdinalIgnoreCase)
-                || !string.Equals(beforeAttachedGuest, usb.AttachedGuestComputerName, StringComparison.Ordinal)
-                || !string.Equals(beforeClientIp, usb.ClientIpAddress, StringComparison.OrdinalIgnoreCase)
-                || beforeGuestBlocked != usb.IsGuestConnectionBlocked)
-            {
-                usbVisualChanged = true;
+                // A concurrent push/refresh may have published a newer catalog.
+                Interlocked.CompareExchange(ref _usbCatalog, filtered, original);
             }
         }
 
-        for (var index = _usbDevices.Count - 1; index >= 0; index--)
-        {
-            if (!_usbDevices[index].IsGuestConnectionBlocked)
-            {
-                continue;
-            }
-
-            _usbDevices.RemoveAt(index);
-            usbVisualChanged = true;
-        }
-
-        if (usbVisualChanged)
-        {
-            UpdateUsbViews();
-        }
+        if (usbVisualChanged) UpdateUsbViews();
 
         if (!changed)
         {
@@ -8158,10 +8032,15 @@ public sealed partial class App : Application
             GuestConfigService.Save(_configPath, _config);
         }
 
-        _mainWindow?.UpdateHostFeatureAvailability(
+        void UpdateFeatures() => _mainWindow?.UpdateHostFeatureAvailability(
             usbFeatureEnabledByHost: _config.Usb.HostFeatureEnabled,
             sharedFoldersFeatureEnabledByHost: _config.SharedFolders.HostFeatureEnabled,
             hostName: _config.Usb.HostName);
+
+        if (_mainWindow?.DispatcherQueue is { } queue && !queue.HasThreadAccess)
+            queue.TryEnqueue(UpdateFeatures);
+        else
+            UpdateFeatures();
 
         GuestLogger.Info("guest.hostidentity.updated", "Host-Feature-Status per Hyper-V Socket aktualisiert.", new
         {
@@ -8179,37 +8058,6 @@ public sealed partial class App : Application
     {
         var keys = _config?.Usb?.AutoConnectDeviceKeys;
         return keys is not null && keys.Any(static key => !string.IsNullOrWhiteSpace(key));
-    }
-
-    private bool ShouldApplyUsbAutoConnectForRefresh(RefreshReason reason, string trigger)
-    {
-        if (!HasConfiguredUsbAutoConnect())
-        {
-            return false;
-        }
-
-        if (_startupDeferredTasksCompleted)
-        {
-            return true;
-        }
-
-        var normalizedTrigger = (trigger ?? string.Empty).Trim();
-        if (string.Equals(normalizedTrigger, "startup-initial-usb-list", StringComparison.OrdinalIgnoreCase)
-            || normalizedTrigger.StartsWith("startup-autoconnect-", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(normalizedTrigger, "push-share-changed-aggressive", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        GuestLogger.Debug("usb.autoconnect.startup_gate", "USB Auto-Connect bis Abschluss der Startup-Initialisierung zurückgestellt.", new
-        {
-            reason,
-            trigger,
-            startupDeferredDone = _startupDeferredTasksCompleted,
-            startupCatalogReady = _startupUsbCatalogLoadedFromHost
-        });
-
-        return false;
     }
 
     private string? ResolveSharedFolderHostTarget()
@@ -8264,16 +8112,16 @@ public sealed partial class App : Application
 
         foreach (var key in expiredDisconnectCooldownKeys)
         {
-            _usbAutoConnectCooldownAfterDisconnectUntilUtc.Remove(key);
+            _usbAutoConnectCooldownAfterDisconnectUntilUtc.TryRemove(key, out _);
         }
 
-        var candidates = devices
+        var eligible = devices.Where(device => UsbAutoConnectPolicy.IsCandidate(device)
+            && UsbAutoConnectPolicy.IsConfigured(keySet, devices, device)).ToArray();
+        _usbRetriedProfiles.IntersectWith(eligible.Select(UsbAutoConnectPolicy.ProfileKey));
+
+        var candidates = eligible
             .Where(device =>
-                !string.IsNullOrWhiteSpace(device.BusId)
-                && device.IsRemoteAvailable
-                && !device.IsAttached
-                && !device.IsAttachedByOtherGuest
-                && IsConfiguredAutoConnectForDevice(keySet, devices, device)
+                !_usbManualDisconnectPendingByBusId.ContainsKey(device.BusId.Trim())
                 && !IsUsbAutoReconnectSuppressedAfterRecentAttach(device.BusId!.Trim(), now, ref reconnectSuppressed)
                 && !IsUsbAutoConnectBlockedByRecentDisconnect(device.BusId!.Trim(), now, ref disconnectCooldownSuppressed)
                 && IsUsbAutoConnectAllowedNow(device.BusId!.Trim(), now, ref backoffSkipped))
@@ -8323,24 +8171,19 @@ public sealed partial class App : Application
                 minInterval: RecurringWarnRateLimitInterval);
         }
 
-        var connectedCount = 0;
-        if (candidates.Count == 1)
+        if (reconnectSuppressed > 0 || disconnectCooldownSuppressed > 0)
         {
-            var busId = candidates[0];
-            var result = await ConnectUsbAsync(busId, skipCachedAttachedCheck: true);
-            if (result == 0)
+            foreach (var device in eligible)
             {
-                _usbAutoConnectBackoffUntilUtc.Remove(busId);
-                connectedCount = 1;
+                var bus = device.BusId.Trim();
+                if (_usbLastAttachSuccessUtcByBusId.TryGetValue(bus, out var attached))
+                    ScheduleUsbRetry(bus, attached.AddSeconds(GuestUsbAutoConnectReconnectSuppressSeconds));
+                if (_usbAutoConnectCooldownAfterDisconnectUntilUtc.TryGetValue(bus, out var cooldown))
+                    ScheduleUsbRetry(bus, cooldown);
             }
-            else
-            {
-                _usbAutoConnectBackoffUntilUtc[busId] = DateTimeOffset.UtcNow.AddSeconds(GuestUsbAutoConnectFailureBackoffSeconds);
-            }
-
-            return connectedCount;
         }
 
+        var connectedCount = 0;
         var maxConcurrentConnects = Math.Clamp(candidates.Count, 1, 3);
         using var autoConnectThrottle = new SemaphoreSlim(maxConcurrentConnects, maxConcurrentConnects);
 
@@ -8349,11 +8192,19 @@ public sealed partial class App : Application
             await autoConnectThrottle.WaitAsync();
             try
             {
-                var result = await ConnectUsbAsync(busId, skipCachedAttachedCheck: true);
+                var current = devices.First(d => string.Equals(d.BusId.Trim(), busId, StringComparison.OrdinalIgnoreCase));
+                if (_isExitRequested || !IsUsbFeatureEnabled()
+                    || !UsbAutoConnectPolicy.IsConfigured(_config?.Usb?.AutoConnectDeviceKeys ?? [], devices, current))
+                {
+                    return (BusId: busId, Result: -1);
+                }
+
+                var result = await ConnectUsbAsync(busId, autoTarget: current);
                 return (BusId: busId, Result: result);
             }
-            catch
+            catch (Exception ex)
             {
+                GuestLogger.Warn("usb.autoconnect.failed", ex.Message, new { busId });
                 return (BusId: busId, Result: 1);
             }
             finally
@@ -8365,18 +8216,61 @@ public sealed partial class App : Application
         var connectResults = await Task.WhenAll(connectTasks);
         foreach (var connectResult in connectResults)
         {
+            var device = eligible.First(d => string.Equals(d.BusId.Trim(), connectResult.BusId, StringComparison.OrdinalIgnoreCase));
+            var profile = UsbAutoConnectPolicy.ProfileKey(device);
             if (connectResult.Result == 0)
             {
+                _usbRetriedProfiles.Remove(profile);
                 _usbAutoConnectBackoffUntilUtc.Remove(connectResult.BusId);
                 connectedCount++;
             }
-            else
+            else if (connectResult.Result != -1)
             {
-                _usbAutoConnectBackoffUntilUtc[connectResult.BusId] = DateTimeOffset.UtcNow.AddSeconds(GuestUsbAutoConnectFailureBackoffSeconds);
+                var next = DateTimeOffset.UtcNow.AddSeconds(GuestUsbAutoConnectFailureBackoffSeconds);
+                _usbAutoConnectBackoffUntilUtc[connectResult.BusId] = next;
+                if (_usbRetriedProfiles.Add(profile)) ScheduleUsbRetry(connectResult.BusId, next);
             }
         }
 
         return connectedCount;
+    }
+
+    private void ScheduleUsbCatalogRecovery(string trigger)
+    {
+        if (_usbRecoveryPending || !HasConfiguredUsbAutoConnect()
+            || trigger.Contains("auto-connect-retry", StringComparison.OrdinalIgnoreCase)) return;
+        _usbRecoveryPending = true;
+        ScheduleUsbRetry("catalog", DateTimeOffset.UtcNow.AddSeconds(5));
+    }
+
+    private readonly ConcurrentDictionary<(string Bus, DateTimeOffset Deadline), byte> _scheduledUsbRetries = new();
+
+    private void ScheduleUsbRetry(string bus, DateTimeOffset deadline)
+    {
+        var delay = deadline - DateTimeOffset.UtcNow;
+        var key = (bus, deadline);
+        if (delay <= TimeSpan.Zero || !_scheduledUsbRetries.TryAdd(key, 0)) return;
+
+        SafeFireAndForget.Run(RetryAsync(), operation: "usb-autoconnect-retry");
+        async Task RetryAsync()
+        {
+            try
+            {
+                await Task.Delay(delay + TimeSpan.FromMilliseconds(250));
+                if (_isExitRequested || !IsUsbFeatureEnabled() || !HasConfiguredUsbAutoConnect()) return;
+                if (bus == "catalog")
+                {
+                    if (!_usbRecoveryPending) return;
+                    _usbRecoveryPending = false;
+                }
+                // Re-read the catalog, never attach the cached bus ID after a delay.
+                await RefreshUsbDevicesAsync(RefreshReason.PushNotification, false, true, true, "auto-connect-retry");
+            }
+            finally
+            {
+                _scheduledUsbRetries.TryRemove(key, out _);
+            }
+        }
     }
 
     private bool ShouldLogUsbRefreshSuccess(
@@ -8456,7 +8350,7 @@ public sealed partial class App : Application
 
         if (blockedUntilUtc <= now)
         {
-            _usbAutoConnectCooldownAfterDisconnectUntilUtc.Remove(busId);
+            _usbAutoConnectCooldownAfterDisconnectUntilUtc.TryRemove(busId, out _);
             return false;
         }
 
@@ -8477,30 +8371,25 @@ public sealed partial class App : Application
 
     private async Task<IReadOnlyList<UsbIpDeviceInfo>> GetRemoteUsbDevicesWithTimeoutAsync(string hostAddress, CancellationToken cancellationToken)
     {
-        var operationTask = _usbService.GetRemoteDevicesAsync(hostAddress, CancellationToken.None);
-        var timeoutTask = Task.Delay(TimeSpan.FromSeconds(UsbServiceOperationTimeoutSeconds), cancellationToken);
-        var completedTask = await Task.WhenAny(operationTask, timeoutTask);
-
-        if (!ReferenceEquals(completedTask, operationTask))
-        {
-            throw new TimeoutException($"USB Remote-Refresh Timeout nach {UsbServiceOperationTimeoutSeconds}s (Host={hostAddress}).");
-        }
-
-        return await operationTask;
+        return await ReadUsbCatalogAsync(token => _usbService.GetRemoteDevicesAsync(hostAddress, token), cancellationToken);
     }
 
-    private async Task<IReadOnlyList<UsbIpDeviceInfo>> GetLocalUsbDevicesWithTimeoutAsync(CancellationToken cancellationToken)
+    private Task<IReadOnlyList<UsbIpDeviceInfo>> GetLocalUsbDevicesWithTimeoutAsync(CancellationToken cancellationToken) =>
+        ReadUsbCatalogAsync(_usbService.GetDevicesAsync, cancellationToken);
+
+    private static async Task<IReadOnlyList<UsbIpDeviceInfo>> ReadUsbCatalogAsync(
+        Func<CancellationToken, Task<IReadOnlyList<UsbIpDeviceInfo>>> read, CancellationToken cancellationToken)
     {
-        var operationTask = _usbService.GetDevicesAsync(CancellationToken.None);
-        var timeoutTask = Task.Delay(TimeSpan.FromSeconds(UsbServiceOperationTimeoutSeconds), cancellationToken);
-        var completedTask = await Task.WhenAny(operationTask, timeoutTask);
-
-        if (!ReferenceEquals(completedTask, operationTask))
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(UsbServiceOperationTimeoutSeconds));
+        try
         {
-            throw new TimeoutException($"USB Local-Refresh Timeout nach {UsbServiceOperationTimeoutSeconds}s.");
+            return await read(deadline.Token).WaitAsync(deadline.Token);
         }
-
-        return await operationTask;
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException($"USB-Refresh Timeout nach {UsbServiceOperationTimeoutSeconds}s.");
+        }
     }
 
     private static string BuildUsbDeviceIdentityKey(UsbIpDeviceInfo device)
@@ -8548,6 +8437,8 @@ public sealed partial class App : Application
 
     private static IEnumerable<string> BuildUsbIdentityAliasKeys(UsbIpDeviceInfo device)
     {
+        // The live host mapping for this port disambiguates two devices of the same model.
+        if (!string.IsNullOrWhiteSpace(device.BusId)) yield return "busid:" + device.BusId.Trim();
         if (!string.IsNullOrWhiteSpace(device.DeviceIdentityKey))
         {
             yield return device.DeviceIdentityKey.Trim();
@@ -8582,74 +8473,6 @@ public sealed partial class App : Application
 
     }
 
-    private static string BuildUsbAutoConnectKey(UsbIpDeviceInfo device)
-    {
-        var specific = BuildUsbAutoConnectSpecificKey(device);
-        if (!string.IsNullOrWhiteSpace(specific))
-        {
-            return specific;
-        }
-
-        return BuildUsbDeviceIdentityKey(device);
-    }
-
-    private static string BuildUsbAutoConnectBaseKey(UsbIpDeviceInfo device)
-    {
-        return BuildUsbDeviceIdentityKey(device);
-    }
-
-    private static string BuildUsbAutoConnectSpecificKey(UsbIpDeviceInfo device)
-    {
-        var baseKey = BuildUsbAutoConnectBaseKey(device);
-        if (string.IsNullOrWhiteSpace(baseKey))
-        {
-            return string.Empty;
-        }
-
-        var label = !string.IsNullOrWhiteSpace(device.CustomName)
-            ? device.CustomName
-            : device.CustomComment;
-
-        return string.IsNullOrWhiteSpace(label)
-            ? string.Empty
-            : baseKey + "|meta:" + label.Trim().ToUpperInvariant();
-    }
-
-    private static bool IsConfiguredAutoConnectForDevice(HashSet<string> configuredKeys, IReadOnlyList<UsbIpDeviceInfo> devices, UsbIpDeviceInfo device)
-    {
-        var baseKey = BuildUsbAutoConnectBaseKey(device);
-        if (string.IsNullOrWhiteSpace(baseKey))
-        {
-            return false;
-        }
-
-        var specificKey = BuildUsbAutoConnectSpecificKey(device);
-        if (!string.IsNullOrWhiteSpace(specificKey) && configuredKeys.Contains(specificKey))
-        {
-            return true;
-        }
-
-        // If the base key is ambiguous (same identity for multiple devices),
-        // only a specific metadata key may trigger auto-connect.
-        var baseGroupCount = devices.Count(candidate =>
-            !string.IsNullOrWhiteSpace(candidate.BusId)
-            && string.Equals(BuildUsbAutoConnectBaseKey(candidate), baseKey, StringComparison.OrdinalIgnoreCase));
-
-        if (baseGroupCount > 1)
-        {
-            return false;
-        }
-
-        if (configuredKeys.Contains(baseKey))
-        {
-            return true;
-        }
-
-        var legacyMetaPrefix = baseKey + "|meta:";
-        return configuredKeys.Any(configuredKey =>
-            configuredKey.StartsWith(legacyMetaPrefix, StringComparison.OrdinalIgnoreCase));
-    }
-
     private static string NormalizeUsbHardwareId(string? hardwareId)
     {
         if (string.IsNullOrWhiteSpace(hardwareId))
@@ -8667,6 +8490,11 @@ public sealed partial class App : Application
     }
 
     private List<UsbIpDeviceInfo> MergeHostIdentityOnlyUsbDevices(IReadOnlyList<UsbIpDeviceInfo> transportList)
+    {
+        lock (_usbIdentitySync) return MergeHostIdentityOnlyUsbDevicesCore(transportList);
+    }
+
+    private List<UsbIpDeviceInfo> MergeHostIdentityOnlyUsbDevicesCore(IReadOnlyList<UsbIpDeviceInfo> transportList)
     {
         var merged = transportList
             .Where(device => device is not null)
@@ -8785,13 +8613,127 @@ public sealed partial class App : Application
         return false;
     }
 
+    private void ReplaceUsbIdentityCache(HostIdentityInfo identity)
+    {
+        _hostUsbMetadataByKey.Clear();
+        _hostUsbDescriptionsByKey.Clear();
+        _hostHardwareByBus.Clear();
+        _hostUsbAttachmentsByBusId.Clear();
+        _hostUsbSharedPersistedGuidByBusId.Clear();
+        foreach (var entry in identity.Features?.UsbDeviceMetadata ?? [])
+        {
+            if (entry is null)
+            {
+                continue;
+            }
+
+            var key = (entry.DeviceKey ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                continue;
+            }
+
+            var customName = (entry.CustomName ?? string.Empty).Trim();
+            var comment = (entry.Comment ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(customName) && string.IsNullOrWhiteSpace(comment) && !entry.BlockInGuest)
+            {
+                continue;
+            }
+
+            _hostUsbMetadataByKey[key] = new UsbDeviceMetadataEntry
+            {
+                DeviceKey = key,
+                CustomName = customName,
+                Comment = comment,
+                BlockInGuest = entry.BlockInGuest
+            };
+        }
+
+        foreach (var entry in identity.Features?.UsbDeviceDescriptions ?? [])
+        {
+            if (entry is null)
+            {
+                continue;
+            }
+
+            var key = (entry.DeviceKey ?? string.Empty).Trim();
+            var description = (entry.Description ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(description))
+            {
+                continue;
+            }
+
+            _hostUsbDescriptionsByKey[key] = description;
+            if (TryExtractBusIdFromHostIdentityKey(key, out var bus) && !string.IsNullOrWhiteSpace(entry.HardwareIdentityKey))
+            {
+                _hostHardwareByBus[bus] = entry;
+            }
+        }
+
+        foreach (var entry in identity.Features?.UsbDeviceAttachments ?? [])
+        {
+            if (entry is null)
+            {
+                continue;
+            }
+
+            var busId = (entry.BusId ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(busId))
+            {
+                continue;
+            }
+
+            _hostUsbAttachmentsByBusId[busId] = new UsbDeviceAttachmentEntry
+            {
+                BusId = busId,
+                GuestComputerName = (entry.GuestComputerName ?? string.Empty).Trim(),
+                SourceVmId = (entry.SourceVmId ?? string.Empty).Trim(),
+                GuestVmName = (entry.GuestVmName ?? string.Empty).Trim(),
+                ClientIpAddress = (entry.ClientIpAddress ?? string.Empty).Trim()
+            };
+        }
+
+        foreach (var entry in identity.Features?.UsbDeviceShares ?? [])
+        {
+            if (entry is null)
+            {
+                continue;
+            }
+
+            var busId = (entry.BusId ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(busId))
+            {
+                continue;
+            }
+
+            _hostUsbSharedPersistedGuidByBusId[busId] = (entry.PersistedGuid ?? string.Empty).Trim();
+        }
+    }
+
     private void ApplyHostUsbMetadata(UsbIpDeviceInfo device)
+    {
+        lock (_usbIdentitySync) ApplyHostUsbMetadataCore(device);
+    }
+
+    private void ApplyHostUsbMetadataCore(UsbIpDeviceInfo device)
     {
         if (device is null)
         {
             return;
         }
 
+        if (_hostHardwareByBus.TryGetValue(device.BusId.Trim(), out var hardware))
+        {
+            var host = new UsbIpDeviceInfo { HardwareIdentityKey = hardware.HardwareIdentityKey ?? "" };
+            if (!UsbAutoConnectPolicy.Compatible(device, host))
+            {
+                // Transport and host are observing different devices on the same port.
+                device.IsGuestConnectionBlocked = true;
+                return;
+            }
+            device.HardwareIdentityKey = host.HardwareIdentityKey;
+            if (!string.IsNullOrWhiteSpace(hardware.DeviceIdentityKey)) device.DeviceIdentityKey = hardware.DeviceIdentityKey;
+        }
         ApplyHostUsbSharedStateHint(device);
 
         foreach (var lookupKey in BuildUsbIdentityAliasKeys(device))
@@ -9009,6 +8951,7 @@ public sealed partial class App : Application
                             UsbHyperVProbeFailureThresholdBeforeRestart - 1);
 
                         UpdateUsbDiagnosticsPanel();
+                        await Task.Delay(TimeSpan.FromSeconds(GuestUsbDiagnosticsProbeIntervalSeconds), cancellationToken);
                         continue;
                     }
 

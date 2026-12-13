@@ -50,11 +50,6 @@ public sealed class UsbIpDeviceInfo
                 return "Busy";
             }
 
-            if (!IsConnected && IsShared)
-            {
-                return "Shared";
-            }
-
             if (IsAttached)
             {
                 return "Attached";

@@ -44,7 +44,8 @@ public sealed class HyperVSocketDiagnosticsHostListener : IDisposable
 
         _listener = listener;
         _cts = new CancellationTokenSource();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var lifetime = _cts.Token;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(lifetime));
         IsRunning = true;
     }
 
@@ -96,13 +97,14 @@ public sealed class HyperVSocketDiagnosticsHostListener : IDisposable
             var sourceVmId = TryGetRemoteVmId(socket);
             await using var stream = new NetworkStream(socket, ownsSocket: true);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 512, leaveOpen: false);
+            var messages = new BoundedLineReader(reader, 256 * 1024);
 
             while (!cancellationToken.IsCancellationRequested)
             {
                 string? line;
                 try
                 {
-                    line = await reader.ReadLineAsync(cancellationToken);
+                    line = await messages.ReadLineAsync(cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -125,7 +127,7 @@ public sealed class HyperVSocketDiagnosticsHostListener : IDisposable
                 }
 
                 var ack = ParseAckPayload(payload);
-                if (!string.IsNullOrWhiteSpace(sourceVmId) && string.IsNullOrWhiteSpace(ack.SourceVmId))
+                if (!string.IsNullOrWhiteSpace(sourceVmId))
                 {
                     ack.SourceVmId = sourceVmId;
                 }

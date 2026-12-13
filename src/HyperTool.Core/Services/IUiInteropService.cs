@@ -11,6 +11,8 @@ public interface IUiInteropService
 {
     UnsavedConfigPromptResult ShowUnsavedConfigPrompt();
 
+    bool ConfirmDestructiveAction(string title, string message);
+
     void ShowInfoMessage(string title, string message);
 
     void SetClipboardText(string text);

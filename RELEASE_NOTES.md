@@ -1,6 +1,38 @@
 # HyperTool Release Notes
 
-## v2.7.2
+## v3.0.1 · 13. Dezember 2026
+
+**HyperTool V3 für Host und Gast** bringt eine gemeinsame Schnellsuche, überarbeitete VM-Steuerung und einen verbesserten USB-Abgleich. Diese Version enthält die Änderungen seit dem letzten GitHub-Release v2.7.1.
+
+### USB und Auto-Connect
+
+- Bereits freigegebene Geräte können sich automatisch verbinden. Der Gast erkennt vorhandene USB/IP-Exporte und spart damit eine erneute Freigabeanforderung.
+- Beim Umstecken gleicht der Gast die Hardwarekennung mit dem Host ab. Hauptfenster und Tray verwenden dieselben Profile. Bei mehreren passenden Geräten bleibt die Auswahl manuell.
+- Nach dem Abziehen des letzten Geräts übermittelt der Host auch eine leere Liste. Nach schnellen Änderungen und unterbrochenen Verbindungen prüft der Gast den Status erneut.
+
+### Bedienung, Dateien und Updates
+
+- **Strg+K** öffnet die Schnellsuche in Host und WinUI-Gast. Beide Anwendungen haben eine anpassbare Navigation und ein überarbeitetes helles und dunkles Design.
+- Der Host bietet einen eigenen Ablauf zum Klonen von VMs und erstellt Berichte für Import, Export und Klonen. Hartes Ausschalten und das Aufheben aller USB-Freigaben erfordern eine Bestätigung.
+- Der Dateidienst schützt das Stammverzeichnis und vermeidet die automatische Wiederholung schreibender Aufträge nach einem Verbindungsabbruch.
+- Die WinUI-Anwendungen prüfen vor der Update-Installation die Paketrolle, Version und SHA-256-Prüfsumme.
+
+### Hinweise zum Update
+
+Sichere die Einstellungen, beende die Apps im Tray und aktualisiere zuerst den Host, danach die Gäste. V3 verwendet die Installationskennungen von V2. Alte USB-Profile mit reiner Bus-ID bitte am gewünschten Gerät einmal neu aktivieren. Verwende den gemeinsamen Freigabekatalog nur mit vertrauenswürdigen VMs.
+
+**Prüfstand** · 65 automatisierte Tests bestanden. Der Praxistest mit echten USB-Geräten unter Hyper-V steht noch aus. Die Installer sind unsigniert. [USB-Diagnose und Abnahme](docs/USB-3.0.1.md)
+
+## v3.0.0 · Zwischenstand
+
+- Host und Gast haben eine gemeinsame Schnellsuche mit Strg+K, eine einklappende Navigation, neue Symbole und aufeinander abgestimmte helle und dunkle Farben. Die VM-Übersicht zeigt die Anzahl aktiver Maschinen.
+- Der Host fragt vor dem harten Ausschalten und dem Aufheben aller USB-Freigaben nach. Änderungen an VM-Kacheln werden gezielt dargestellt.
+- USB-Tunnel geben bei einseitig beendeten Verbindungen die Gegenrichtung nach einer kurzen Wartezeit frei. Netzwerkbefehle und USB-Freigabeanfragen berücksichtigen die am Socket ermittelte VM-ID.
+- Der Dateidienst schützt das Stammverzeichnis, verweigert Verknüpfungen innerhalb der Freigabe und erhält Zielordner bei Namenskonflikten. Ändernde Aufträge werden nach Verbindungsfehlern nicht automatisch erneut gesendet.
+- WinUI-Updates prüfen Paketrolle, Version und SHA-256. Die Setups beenden keine Prozesse mehr pauschal über ihren Dateinamen.
+- Konfigurationsdateien von Host und WinUI-Gast werden über eine temporäre Datei ersetzt. Die Tests decken unter anderem fehlgeschlagene Schreibvorgänge ab.
+
+## v2.7.2 · Zwischenstand
 
 ### Verbessert
 

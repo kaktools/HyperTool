@@ -16,7 +16,7 @@ public sealed class GitHubUpdateService : IUpdateService
         HttpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
     }
 
-    public async Task<(bool Success, bool HasUpdate, string Message, string? LatestVersion, string? ReleaseUrl, string? InstallerDownloadUrl, string? InstallerFileName)> CheckForUpdateAsync(
+    public async Task<(bool Success, bool HasUpdate, string Message, string? LatestVersion, string? ReleaseUrl, string? InstallerDownloadUrl, string? InstallerFileName, string? InstallerDigest)> CheckForUpdateAsync(
         string owner,
         string repo,
         string currentVersion,
@@ -25,7 +25,7 @@ public sealed class GitHubUpdateService : IUpdateService
     {
         if (string.IsNullOrWhiteSpace(owner) || string.IsNullOrWhiteSpace(repo))
         {
-            return (false, false, "GitHub Owner/Repo fehlt.", null, null, null, null);
+            return (false, false, "GitHub Owner/Repo fehlt.", null, null, null, null, null);
         }
 
         var repoUrl = $"https://github.com/{owner}/{repo}";
@@ -49,28 +49,28 @@ public sealed class GitHubUpdateService : IUpdateService
                     ? urlElement.GetString()
                     : releasePageUrl;
 
-                var installerAsset = TryFindInstallerAsset(doc.RootElement, installerAssetHint);
+                var installerAsset = TryFindInstallerAsset(doc.RootElement, installerAssetHint, latestTag);
 
                 if (string.IsNullOrWhiteSpace(latestTag))
                 {
-                    return (false, false, "Keine Versionsinformation im neuesten Release gefunden.", null, htmlUrl, installerAsset?.DownloadUrl, installerAsset?.Name);
+                    return (false, false, "Keine Versionsinformation im neuesten Release gefunden.", null, htmlUrl, installerAsset?.DownloadUrl, installerAsset?.Name, installerAsset?.Digest);
                 }
 
                 var releaseComparison = CompareVersions(currentVersion, latestTag, htmlUrl);
-                return (releaseComparison.Success, releaseComparison.HasUpdate, releaseComparison.Message, releaseComparison.LatestVersion, releaseComparison.ReleaseUrl, installerAsset?.DownloadUrl, installerAsset?.Name);
+                return (releaseComparison.Success, releaseComparison.HasUpdate, releaseComparison.Message, releaseComparison.LatestVersion, releaseComparison.ReleaseUrl, installerAsset?.DownloadUrl, installerAsset?.Name, installerAsset?.Digest);
             }
 
             if (releaseResponse.StatusCode != System.Net.HttpStatusCode.NotFound)
             {
                 var errorMessage = await TryReadGitHubErrorMessageAsync(releaseResponse, cancellationToken);
-                return (false, false, $"GitHub API Fehler: {(int)releaseResponse.StatusCode} {errorMessage}", null, releasePageUrl, null, null);
+                return (false, false, $"GitHub API Fehler: {(int)releaseResponse.StatusCode} {errorMessage}", null, releasePageUrl, null, null, null);
             }
 
             using var tagsResponse = await HttpClient.GetAsync(tagsApi, cancellationToken);
             if (!tagsResponse.IsSuccessStatusCode)
             {
                 var tagsErrorMessage = await TryReadGitHubErrorMessageAsync(tagsResponse, cancellationToken);
-                return (false, false, $"GitHub API Fehler: {(int)tagsResponse.StatusCode} {tagsErrorMessage}", null, releasePageUrl, null, null);
+                return (false, false, $"GitHub API Fehler: {(int)tagsResponse.StatusCode} {tagsErrorMessage}", null, releasePageUrl, null, null, null);
             }
 
             var tagsJson = await tagsResponse.Content.ReadAsStringAsync(cancellationToken);
@@ -78,7 +78,7 @@ public sealed class GitHubUpdateService : IUpdateService
 
             if (tagsDoc.RootElement.ValueKind != JsonValueKind.Array || tagsDoc.RootElement.GetArrayLength() == 0)
             {
-                return (true, false, "Keine Releases oder Tags gefunden.", null, releasePageUrl, null, null);
+                return (true, false, "Keine Releases oder Tags gefunden.", null, releasePageUrl, null, null, null);
             }
 
             var firstTag = tagsDoc.RootElement[0];
@@ -88,27 +88,27 @@ public sealed class GitHubUpdateService : IUpdateService
 
             if (string.IsNullOrWhiteSpace(tagName))
             {
-                return (false, false, "Tag-Information ohne Versionsnamen gefunden.", null, releasePageUrl, null, null);
+                return (false, false, "Tag-Information ohne Versionsnamen gefunden.", null, releasePageUrl, null, null, null);
             }
 
             var tagComparison = CompareVersions(currentVersion, tagName, $"{repoUrl}/tags");
             var prefix = tagComparison.HasUpdate ? "Update verfügbar (Tag): " : "Kein neuer Release gefunden, letzter Tag: ";
-            return (tagComparison.Success, tagComparison.HasUpdate, prefix + tagName, tagName, tagComparison.ReleaseUrl, null, null);
+            return (tagComparison.Success, tagComparison.HasUpdate, prefix + tagName, tagName, tagComparison.ReleaseUrl, null, null, null);
         }
         catch (Exception ex)
         {
-            return (false, false, $"Updatecheck fehlgeschlagen: {ex.Message}", null, releasePageUrl, null, null);
+            return (false, false, $"Updatecheck fehlgeschlagen: {ex.Message}", null, releasePageUrl, null, null, null);
         }
     }
 
-    private static (string Name, string DownloadUrl)? TryFindInstallerAsset(JsonElement releaseRoot, string? installerAssetHint)
+    internal static (string Name, string DownloadUrl, string Digest)? TryFindInstallerAsset(JsonElement releaseRoot, string? installerAssetHint, string tag)
     {
         if (!releaseRoot.TryGetProperty("assets", out var assetsElement) || assetsElement.ValueKind != JsonValueKind.Array)
         {
             return null;
         }
 
-        var candidates = new List<(string Name, string DownloadUrl, int Score)>();
+        var candidates = new List<(string Name, string DownloadUrl, string Digest, int Score)>();
 
         foreach (var asset in assetsElement.EnumerateArray())
         {
@@ -130,6 +130,22 @@ public sealed class GitHubUpdateService : IUpdateService
                 && !lowerName.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
+            }
+
+            if (!asset.TryGetProperty("digest", out var digestElement)
+                || digestElement.ValueKind != JsonValueKind.String
+                || digestElement.GetString() is not { } digest
+                || !InstallerDownload.IsValidDigest(digest)
+                || !InstallerDownload.IsValidAsset(name, downloadUrl)
+                || lowerName.Contains("arm64") || lowerName.Contains("aarch64")
+                || lowerName.Contains("x86") || lowerName.Contains("win32"))
+                continue;
+
+            if (installerAssetHint is "HyperTool-Setup" or "HyperTool-Guest-Setup")
+            {
+                var expected = $"{installerAssetHint}-{NormalizeVersion(tag)}.exe";
+                if (!name.Equals(expected, StringComparison.OrdinalIgnoreCase))
+                    continue;
             }
 
             var score = 0;
@@ -159,19 +175,13 @@ public sealed class GitHubUpdateService : IUpdateService
                 score += 5;
             }
 
-            if (lowerName.Contains("arm64", StringComparison.OrdinalIgnoreCase)
-                || lowerName.Contains("aarch64", StringComparison.OrdinalIgnoreCase))
-            {
-                score -= 4;
-            }
-
             if (!string.IsNullOrWhiteSpace(installerAssetHint)
                 && lowerName.Contains(installerAssetHint.Trim().ToLowerInvariant(), StringComparison.OrdinalIgnoreCase))
             {
                 score += 8;
             }
 
-            candidates.Add((name, downloadUrl, score));
+            candidates.Add((name, downloadUrl, digest, score));
         }
 
         var selected = candidates
@@ -181,10 +191,10 @@ public sealed class GitHubUpdateService : IUpdateService
 
         return string.IsNullOrWhiteSpace(selected.Name) || string.IsNullOrWhiteSpace(selected.DownloadUrl)
             ? null
-            : (selected.Name, selected.DownloadUrl);
+            : (selected.Name, selected.DownloadUrl, selected.Digest);
     }
 
-    private static (bool Success, bool HasUpdate, string Message, string? LatestVersion, string? ReleaseUrl) CompareVersions(
+    internal static (bool Success, bool HasUpdate, string Message, string? LatestVersion, string? ReleaseUrl) CompareVersions(
         string currentVersion,
         string latestTag,
         string? releaseUrl)
@@ -198,10 +208,7 @@ public sealed class GitHubUpdateService : IUpdateService
             return (true, semverHasUpdate, semverHasUpdate ? $"Update verfügbar: {latestTag}" : "Bereits aktuell.", latestTag, releaseUrl);
         }
 
-        var latestVersion = NormalizeVersion(latestTag);
-        var current = NormalizeVersion(currentVersion);
-        var hasUpdate = !string.Equals(latestVersion, current, StringComparison.OrdinalIgnoreCase);
-        return (true, hasUpdate, hasUpdate ? $"Update verfügbar: {latestTag}" : "Bereits aktuell.", latestTag, releaseUrl);
+        return (false, false, "Versionsangaben sind nicht vergleichbar.", latestTag, releaseUrl);
     }
 
     private static async Task<string> TryReadGitHubErrorMessageAsync(HttpResponseMessage response, CancellationToken cancellationToken)
@@ -276,7 +283,7 @@ public sealed class GitHubUpdateService : IUpdateService
                 ? withoutBuildMetadata[(prereleaseIndex + 1)..]
                 : string.Empty;
 
-            var coreSegments = corePart.Split('.', StringSplitOptions.RemoveEmptyEntries);
+            var coreSegments = corePart.Split('.');
             if (coreSegments.Length == 0)
             {
                 return false;

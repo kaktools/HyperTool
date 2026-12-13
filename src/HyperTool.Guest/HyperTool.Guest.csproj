@@ -27,6 +27,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\HyperTool.WinUI\Helpers\WorkspaceControls.cs" Link="Compat\WorkspaceControls.cs" />
     <Compile Include="..\HyperTool.WinUI\Helpers\DwmWindowHelper.cs" Link="Compat\DwmWindowHelper.cs" />
     <Compile Include="..\HyperTool.WinUI\Views\LifecycleVisuals.cs" Link="Compat\LifecycleVisuals.cs" />
     <Compile Include="..\HyperTool.WinUI\Views\SplashWindow.cs" Link="Compat\SplashWindow.cs" />

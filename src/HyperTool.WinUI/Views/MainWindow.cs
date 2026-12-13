@@ -95,7 +95,6 @@ public sealed class MainWindow : Window
         0xB4,
         0xF0,
         0xCC);
-    private static readonly HttpClient RuntimeInstallerDownloadClient = new();
 
     private readonly IThemeService _themeService;
     private readonly MainViewModel _viewModel;
@@ -211,7 +210,10 @@ public sealed class MainWindow : Window
     private DispatcherQueueTimer? _vmAdapterCardsRefreshDebounceTimer;
     private DateTimeOffset _lastVmRuntimeAutoRefreshUtc = DateTimeOffset.MinValue;
     private bool _vmRuntimeAutoRefreshInProgress;
-    private string _vmChipRefreshSignature = string.Empty;
+    private readonly TextBlock _fleetSummary = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly Dictionary<Button, VmChipState> _chipStates = new();
+    private sealed record VmChipState(string Name, string Label, string State, string Network,
+        string Agent, string Cpu, string Ram, bool Selected, bool Default, bool Dark);
     private bool _suppressHostFeatureToggleEvents;
     private bool _suppressUsbSelectionEvents;
     private bool _startupUpdatePromptShown;
@@ -1536,10 +1538,68 @@ public sealed class MainWindow : Window
         DwmWindowHelper.ResizeForCurrentDpi(this, DefaultWindowWidth, DefaultWindowHeight);
     }
 
+    private IEnumerable<SearchTarget> SearchTargets()
+    {
+        SearchTarget Page(string name, string keywords, int index, Action? select = null) =>
+            new(name, keywords, () =>
+            {
+                _viewModel.SelectedMenuIndex = index;
+                if (_viewModel.SelectedMenuIndex == index) select?.Invoke();
+                return Task.CompletedTask;
+            });
+
+        yield return Page("Maschinen", "VM CPU RAM ISO Netzwerk Adapter Switch Konsole klonen importieren exportieren", 0);
+        yield return Page("USB-Geräte", "usbipd teilen sperren freigeben", 1);
+        yield return Page("Freigaben", "Shared Folder Ordner", 2);
+        yield return Page("Prüfpunkte", "Snapshot Checkpoint", 3);
+        yield return Page("Einstellungen", "Design Autostart Tray", 4);
+        yield return Page("Info & Updates", "Version", 5);
+        yield return new("Ressourcenmonitor", "CPU RAM", () => { OpenResourceMonitorWindow(); return Task.CompletedTask; });
+        yield return new("Hostnetzwerk", "Netzwerk Adapter", OpenHostNetworkWindowAsync);
+        yield return new("Hilfe", "Anleitung", () => { OpenHelpWindow(); return Task.CompletedTask; });
+
+        foreach (var vm in _viewModel.AvailableVms)
+        {
+            yield return Page($"VM  ·  {vm.DisplayLabel}  ·  {vm.RuntimeState}", $"{vm.Name} {vm.RuntimeSwitchName} {vm.VmId}", 0, () =>
+            {
+                var current = _viewModel.AvailableVms.FirstOrDefault(item => item.Name == vm.Name && item.VmId == vm.VmId);
+                if (current is null) { _viewModel.PublishNotification("VM ist nicht mehr verfügbar.", "Warning"); return; }
+                _viewModel.SelectVmFromChipCommand.Execute(current);
+                var chip = _vmChipPanel.Children.OfType<Button>().FirstOrDefault(b => Equals(b.Tag, current.Name));
+                chip?.StartBringIntoView();
+            });
+        }
+        foreach (var device in _viewModel.UsbDevices)
+        {
+            yield return SearchTarget.Usb(device, () =>
+            {
+                _viewModel.SelectedMenuIndex = 1;
+                if (_viewModel.SelectedMenuIndex != 1) return Task.CompletedTask;
+                var current = _viewModel.UsbDevices.FirstOrDefault(item => BuildUsbRuntimeSelectionKey(item) == BuildUsbRuntimeSelectionKey(device)
+                    && item.HardwareId == device.HardwareId);
+                if (current is null) _viewModel.PublishNotification("USB-Gerät ist nicht mehr verfügbar.", "Warning");
+                else
+                {
+                    _viewModel.SelectedUsbDevice = current;
+                    _usbDevicesListView.ScrollIntoView(current);
+                }
+                return Task.CompletedTask;
+            });
+        }
+        foreach (var share in _viewModel.HostSharedFolders)
+            yield return Page($"Ordner  ·  {share.ShareName}  ·  {share.Label}", share.LocalPath, 2, () =>
+            {
+                var current = _viewModel.HostSharedFolders.FirstOrDefault(item => item.Id == share.Id);
+                if (current is null) return;
+                _sharedFoldersListView.SelectedItem = current;
+                _sharedFoldersListView.ScrollIntoView(current);
+            });
+    }
+
     private UIElement BuildLayout()
     {
         _navButtons.Clear();
-        _vmChipRefreshSignature = string.Empty;
+        _chipStates.Clear();
 
         var root = new Grid
         {
@@ -1574,11 +1634,21 @@ public sealed class MainWindow : Window
         titleRow.Children.Add(new TextBlock
         {
             Text = "HyperTool",
-            FontSize = 24,
+            FontSize = 21,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
         });
+        titleRow.Children.Add(new Border
+        {
+            Background = Application.Current.Resources["AccentSoftBrush"] as Brush,
+            CornerRadius = new CornerRadius(5), Padding = new Thickness(8, 3, 8, 3),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock { Text = "HOST   /   V3", FontSize = 11,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = Application.Current.Resources["AccentStrongBrush"] as Brush }
+        });
         titleStack.Children.Add(titleRow);
-        titleStack.Children.Add(new TextBlock { Text = "dein nützlicher Hyper V Helfer", Opacity = 0.8, Margin = new Thickness(0, 0, 0, 6) });
+        _fleetSummary.Foreground = Application.Current.Resources["TextMutedBrush"] as Brush;
+        titleStack.Children.Add(_fleetSummary);
 
         _vmChipScrollViewer.Content = _vmChipPanel;
         _vmChipScrollViewer.ViewChanged += (_, _) => UpdateVmChipNavigationButtons();
@@ -1637,9 +1707,9 @@ public sealed class MainWindow : Window
 
         var monitorButton = new Button
         {
-            Width = 54,
-            Height = 54,
-            CornerRadius = new CornerRadius(12),
+            Width = 42,
+            Height = 42,
+            CornerRadius = new CornerRadius(9),
             BorderThickness = new Thickness(1),
             BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
             Background = Application.Current.Resources["PanelBackgroundBrush"] as Brush,
@@ -1647,7 +1717,7 @@ public sealed class MainWindow : Window
             Content = new FontIcon
             {
                 Glyph = "\uE9D2",
-                FontSize = 24,
+                FontSize = 21,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             }
@@ -1658,9 +1728,9 @@ public sealed class MainWindow : Window
 
         var helpButton = new Button
         {
-            Width = 54,
-            Height = 54,
-            CornerRadius = new CornerRadius(12),
+            Width = 42,
+            Height = 42,
+            CornerRadius = new CornerRadius(9),
             BorderThickness = new Thickness(1),
             BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
             Background = Application.Current.Resources["PanelBackgroundBrush"] as Brush,
@@ -1668,12 +1738,13 @@ public sealed class MainWindow : Window
             Content = new TextBlock
             {
                 Text = "?",
-                FontSize = 28,
+                FontSize = 21,
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             }
         };
+        ToolTipService.SetToolTip(helpButton, "Hilfe");
         helpButton.Click += (_, _) => OpenHelpWindow();
         titleActions.Children.Add(helpButton);
 
@@ -1682,22 +1753,25 @@ public sealed class MainWindow : Window
             BorderThickness = new Thickness(1),
             BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
             Background = Application.Current.Resources["PanelBackgroundBrush"] as Brush,
-            CornerRadius = new CornerRadius(12),
-            Width = 54,
-            Height = 54,
+            CornerRadius = new CornerRadius(9),
+            Width = 42,
+            Height = 42,
             Padding = new Thickness(6)
         };
         var logoImage = new Image
         {
             Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/Logo.png")),
-            Width = 40,
-            Height = 40,
+            Width = 28,
+            Height = 28,
             RenderTransform = _logoRotateTransform,
             RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5)
         };
+        logoBorder.Background = new SolidColorBrush(Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D));
         logoBorder.Child = logoImage;
         logoBorder.Tapped += (_, _) => RunLogoEasterEgg();
         titleActions.Children.Add(logoBorder);
+        titleActions.Children.Insert(0, WorkspaceControls.Search(headerGrid, SearchTargets,
+            message => _viewModel.PublishNotification(message, "Warning")));
 
         Grid.SetRow(titleActions, 0);
         Grid.SetColumn(titleActions, 1);
@@ -1732,23 +1806,24 @@ public sealed class MainWindow : Window
             Background = Application.Current.Resources["PanelBackgroundBrush"] as Brush,
             Padding = new Thickness(10)
         };
-        var sidebarStack = new StackPanel { Spacing = 8 };
+        var sidebarStack = new StackPanel { Spacing = 4 };
 
-        var vmNavButton = CreateNavButton("▶", "VM", 0);
+        var vmNavButton = CreateNavButton("\uE7F4", "Maschinen", 0);
         sidebarStack.Children.Add(vmNavButton);
-        var usbNavButton = CreateNavButton("🔗", "USB-Share", 1);
+        var usbNavButton = CreateNavButton("\uE88E", "USB-Geräte", 1);
         _usbNavButton = usbNavButton;
         sidebarStack.Children.Add(usbNavButton);
-        var sharedFolderNavButton = CreateNavButton("📁", "Shared Folder", 2);
+        var sharedFolderNavButton = CreateNavButton("\uE8B7", "Freigaben", 2);
         _sharedFolderNavButton = sharedFolderNavButton;
         sidebarStack.Children.Add(sharedFolderNavButton);
-        var snapshotNavButton = CreateNavButton("📷", "Snapshots", 3);
+        var snapshotNavButton = CreateNavButton("\uE81C", "Prüfpunkte", 3);
         sidebarStack.Children.Add(snapshotNavButton);
-        var settingsNavButton = CreateNavButton("⚙", "Einstellungen", 4);
+        var settingsNavButton = CreateNavButton("\uE713", "Einstellungen", 4);
         sidebarStack.Children.Add(settingsNavButton);
-        var infoNavButton = CreateNavButton("ℹ", "Info", 5);
+        var infoNavButton = CreateNavButton("\uE946", "Info & Updates", 5);
         sidebarStack.Children.Add(infoNavButton);
 
+        WorkspaceControls.LayoutNavigation(mainGrid, _navButtons, 1100);
         sidebar.Child = new ScrollViewer
         {
             Content = sidebarStack,
@@ -1779,18 +1854,18 @@ public sealed class MainWindow : Window
         selectedVmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         selectedVmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         selectedVmGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        selectedVmGrid.Children.Add(new TextBlock { Text = "Selected VM", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        selectedVmGrid.Children.Add(new TextBlock { Text = "Maschine", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         var selectedVmName = new TextBlock();
         selectedVmName.SetBinding(TextBlock.TextProperty, new Binding { Source = _viewModel, Path = new PropertyPath(nameof(MainViewModel.SelectedVmDisplayName)) });
         Grid.SetColumn(selectedVmName, 1);
         selectedVmGrid.Children.Add(selectedVmName);
-        var stateLabel = new TextBlock { Text = "State", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+        var stateLabel = new TextBlock { Text = "Status", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
         Grid.SetColumn(stateLabel, 2);
         selectedVmGrid.Children.Add(stateLabel);
         _selectedVmStateText.SetBinding(TextBlock.TextProperty, new Binding { Source = _viewModel, Path = new PropertyPath(nameof(MainViewModel.SelectedVmState)) });
         Grid.SetColumn(_selectedVmStateText, 3);
         selectedVmGrid.Children.Add(_selectedVmStateText);
-        var networkLabel = new TextBlock { Text = "Network", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+        var networkLabel = new TextBlock { Text = "Netzwerk", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
         Grid.SetColumn(networkLabel, 4);
         selectedVmGrid.Children.Add(networkLabel);
         var networkText = new TextBlock();
@@ -1832,7 +1907,7 @@ public sealed class MainWindow : Window
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        topRow.Children.Add(new TextBlock { Text = "Notifications", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        topRow.Children.Add(new TextBlock { Text = "Aktivitäten", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         _busyRing.VerticalAlignment = VerticalAlignment.Center;
         _busyRing.IsActive = false;
         Grid.SetColumn(_busyRing, 1);
@@ -1891,8 +1966,8 @@ public sealed class MainWindow : Window
         _notificationExpandedGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(8) });
         _notificationExpandedGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var expandedButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        expandedButtons.Children.Add(CreateIconButton("⧉", "Copy", _viewModel.CopyNotificationsCommand, compact: true));
-        expandedButtons.Children.Add(CreateIconButton("⌫", "Clear", _viewModel.ClearNotificationsCommand, compact: true));
+        expandedButtons.Children.Add(CreateIconButton("⧉", "Kopieren", _viewModel.CopyNotificationsCommand, compact: true));
+        expandedButtons.Children.Add(CreateIconButton("⌫", "Leeren", _viewModel.ClearNotificationsCommand, compact: true));
         Grid.SetRow(expandedButtons, 0);
         _notificationExpandedGrid.Children.Add(expandedButtons);
 
@@ -1941,23 +2016,17 @@ public sealed class MainWindow : Window
         };
         var actionStack = new StackPanel { Spacing = 8 };
 
-        var actionRow1 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        actionRow1.Children.Add(CreateIconButton("▶", "Start VM", _viewModel.StartSelectedVmCommand));
-        actionRow1.Children.Add(CreateIconButton("■", "Stop VM", _viewModel.StopSelectedVmCommand));
-        actionRow1.Children.Add(CreateIconButton("⏻", "Hard Off", _viewModel.TurnOffSelectedVmCommand));
-        actionRow1.Children.Add(CreateIconButton("↻", "Restart", _viewModel.RestartSelectedVmCommand));
-        actionRow1.Children.Add(CreateIconButton("🖥", "Open Console", _viewModel.OpenConsoleCommand));
-        actionStack.Children.Add(new ScrollViewer
-        {
-            Content = actionRow1,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollMode = ScrollMode.Enabled,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            VerticalScrollMode = ScrollMode.Disabled
-        });
+        var actionRow1 = new ActionPanel();
+        actionRow1.Children.Add(CreateIconButton("▶", "Starten", _viewModel.StartSelectedVmCommand));
+        actionRow1.Children.Add(CreateIconButton("■", "Stoppen", _viewModel.StopSelectedVmCommand));
+        actionRow1.Children.Add(CreateIconButton("⏻", "Ausschalten …", _viewModel.TurnOffSelectedVmCommand));
+        actionRow1.Children.Add(CreateIconButton("↻", "Neustart", _viewModel.RestartSelectedVmCommand));
+        actionRow1.Children.Add(CreateIconButton("🖥", "Konsole", _viewModel.OpenConsoleCommand));
+        actionRow1.Children.Add(CreateIconButton("⟳", "Aktualisieren", _viewModel.RefreshVmStatusCommand));
+        actionRow1.Children.Add(CreateIconButton("🛠", "Konsole neu aufbauen", _viewModel.ReopenConsoleWithSessionEditCommand));
+        actionStack.Children.Add(actionRow1);
 
-        var actionRow2 = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        actionRow2.Children.Add(CreateIconButton("🛠", "Konsole neu aufbauen", _viewModel.ReopenConsoleWithSessionEditCommand));
+        var actionRow2 = new ActionPanel();
         actionRow2.Children.Add(CreateIconButton("✎", "VM umbenennen", onClick: async (_, _) => await RenameSelectedVmWithPromptAsync()));
         actionRow2.Children.Add(CreateIconButton("⚙", "CPU / RAM", onClick: async (_, _) => await EditSelectedVmComputeResourcesAsync()));
         actionRow2.Children.Add(CreateIconButton("🗑", "VM entfernen", onClick: async (_, _) => await RemoveSelectedVmWithConfirmationAsync()));
@@ -1977,28 +2046,18 @@ public sealed class MainWindow : Window
             }
         });
         actionRow2.Children.Add(_unmountIsoButton);
-        actionRow2.Children.Add(CreateIconButton("⟳", "Refresh", _viewModel.RefreshVmStatusCommand));
         actionRow2.Children.Add(CreateIconButton("💾", "Export", _viewModel.ExportSelectedVmCommand));
-        var quickCloneButton = CreateIconButton("🧬", "Clone", _viewModel.CloneSelectedVmCommand);
+        var quickCloneButton = CreateIconButton("🧬", "Klonen", _viewModel.CloneSelectedVmCommand);
         ToolTipService.SetToolTip(quickCloneButton, "Clone: exportiert die ausgewählte VM in einen temporären Staging-Ordner und importiert sie als Kopie mit neuem Namen.");
         actionRow2.Children.Add(quickCloneButton);
         var quickImportButton = CreateIconButton("📥", "Import", _viewModel.ImportVmCommand);
         ToolTipService.SetToolTip(quickImportButton, "Import: 1) VM-Quellordner wählen. 2) Nur im Kopiermodus ggf. Zielordner verwenden.");
         actionRow2.Children.Add(quickImportButton);
-        actionStack.Children.Add(new ScrollViewer
-        {
-            Content = actionRow2,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollMode = ScrollMode.Enabled,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            VerticalScrollMode = ScrollMode.Disabled
-        });
+        actionStack.Children.Add(actionRow2);
         UpdateIsoActionButtons();
 
         actionCard.Child = actionStack;
         grid.Children.Add(actionCard);
-
-        Grid.SetRow(actionRow2, 1);
 
         var networkSection = new Border
         {
@@ -2037,7 +2096,7 @@ public sealed class MainWindow : Window
         footerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var hostText = new TextBlock
         {
-            Text = $"vmconnect host: {_viewModel.VmConnectComputerName}",
+            Text = $"VMConnect · {_viewModel.VmConnectComputerName}",
             Opacity = 0.8,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -2084,7 +2143,7 @@ public sealed class MainWindow : Window
         vmProfileChangeStack.Children.Add(_vmHostNetworkProfileActionButton);
         footerRightStack.Children.Add(vmProfileChangeStack);
 
-        var hostButtonBottom = CreateIconButton("🌐", "Host Network", onClick: async (_, _) => await OpenHostNetworkWindowAsync(), compact: true);
+        var hostButtonBottom = CreateIconButton("🌐", "Hostnetzwerk", onClick: async (_, _) => await OpenHostNetworkWindowAsync(), compact: true);
         footerRightStack.Children.Add(hostButtonBottom);
 
         Grid.SetColumn(footerRightStack, 1);
@@ -2141,10 +2200,10 @@ public sealed class MainWindow : Window
         var actionWrap = new StackPanel { Spacing = 8 };
 
         var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        _snapshotCreateButton = CreateIconButton("📸", "Create", onClick: async (_, _) => await CreateCheckpointWithPromptAsync());
-        _snapshotRestoreButton = CreateIconButton("✅", "Restore", onClick: async (_, _) => await RestoreCheckpointWithConfirmationAsync());
-        _snapshotDeleteButton = CreateIconButton("🗑", "Delete", onClick: async (_, _) => await DeleteCheckpointWithConfirmationAsync());
-        _snapshotRefreshButton = CreateIconButton("⟳", "Refresh", _viewModel.LoadCheckpointsCommand);
+        _snapshotCreateButton = CreateIconButton("📸", "Erstellen", onClick: async (_, _) => await CreateCheckpointWithPromptAsync());
+        _snapshotRestoreButton = CreateIconButton("✅", "Wiederherstellen", onClick: async (_, _) => await RestoreCheckpointWithConfirmationAsync());
+        _snapshotDeleteButton = CreateIconButton("🗑", "Löschen", onClick: async (_, _) => await DeleteCheckpointWithConfirmationAsync());
+        _snapshotRefreshButton = CreateIconButton("⟳", "Aktualisieren", _viewModel.LoadCheckpointsCommand);
 
         actionRow.Children.Add(_snapshotCreateButton);
         actionRow.Children.Add(_snapshotRestoreButton);
@@ -3317,7 +3376,7 @@ public sealed class MainWindow : Window
 
         headerLeft.Children.Add(new TextBlock
         {
-            Text = "USB-Share (USB/IPD als Dienst im Hintergrund)",
+            Text = "USB-Freigaben",
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
         });
@@ -3330,7 +3389,7 @@ public sealed class MainWindow : Window
 
         _usbFeatureControlsPanel = new StackPanel { Spacing = 4 };
 
-        _usbRuntimeInstallButton = CreateIconButton("⬇", "Installation usbip-win", onClick: async (_, _) => await InstallHostUsbRuntimeAsync());
+        _usbRuntimeInstallButton = CreateIconButton("⬇", "usbipd-win installieren", onClick: async (_, _) => await InstallHostUsbRuntimeAsync());
         _usbRuntimeRestartButton = CreateIconButton(ToolRestartIcon, ToolRestartLabel, onClick: async (_, _) => await RestartHostToolAsync());
         var usbRuntimeActionsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         usbRuntimeActionsRow.Children.Add(_usbRuntimeInstallButton);
@@ -3349,11 +3408,11 @@ public sealed class MainWindow : Window
         actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        _usbRefreshButton = CreateIconButton("⟳", "Refresh", _viewModel.RefreshUsbDevicesCommand);
-        _usbShareButton = CreateIconButton("🔓", "Share", _viewModel.BindUsbDeviceCommand);
-        _usbUnshareButton = CreateIconButton("🔒", "Unshare", _viewModel.UnbindUsbDeviceCommand);
-        _usbDetachButton = CreateIconButton("⏏", "Detach", _viewModel.DetachUsbDeviceCommand);
-        _usbUnbindAllButton = CreateIconButton("🧹", "Unbind /all", _viewModel.UnbindAllUsbDevicesCommand);
+        _usbRefreshButton = CreateIconButton("⟳", "Aktualisieren", _viewModel.RefreshUsbDevicesCommand);
+        _usbShareButton = CreateIconButton("🔓", "Freigeben", _viewModel.BindUsbDeviceCommand);
+        _usbUnshareButton = CreateIconButton("🔒", "Sperren", _viewModel.UnbindUsbDeviceCommand);
+        _usbDetachButton = CreateIconButton("⏏", "Trennen", _viewModel.DetachUsbDeviceCommand);
+        _usbUnbindAllButton = CreateIconButton("🧹", "Alle sperren …", _viewModel.UnbindAllUsbDevicesCommand);
 
         Grid.SetColumn(_usbRefreshButton, 0);
         actionRow.Children.Add(_usbRefreshButton);
@@ -3454,7 +3513,7 @@ public sealed class MainWindow : Window
 
         headerGrid.Children.Add(new TextBlock
         {
-            Text = "Device",
+            Text = "Gerät",
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Opacity = 0.9
         });
@@ -4394,35 +4453,13 @@ public sealed class MainWindow : Window
         bool compact = false)
     {
         var iconSize = compact ? 18d : 20d;
-        var iconHost = new Grid
-        {
-            Width = iconSize,
-            Height = iconSize,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        iconHost.Children.Add(new Viewbox
-        {
-            Stretch = Stretch.Uniform,
-            Margin = new Thickness(0),
-            Child = new TextBlock
-            {
-                Text = icon,
-                TextAlignment = TextAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                FontSize = compact ? 16 : 18,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Foreground = Application.Current.Resources["TextPrimaryBrush"] as Brush
-            }
-        });
-
         var content = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 6,
             VerticalAlignment = VerticalAlignment.Center
         };
-        content.Children.Add(iconHost);
+        content.Children.Add(WorkspaceControls.Icon(icon));
         content.Children.Add(new Border
         {
             MinHeight = iconSize,
@@ -4454,6 +4491,7 @@ public sealed class MainWindow : Window
             button.Command = command;
         }
 
+        WorkspaceControls.StyleAction(button, label);
         if (onClick is not null)
         {
             button.Click += onClick;
@@ -4574,63 +4612,13 @@ public sealed class MainWindow : Window
         for (var index = 0; index < _navButtons.Count; index++)
         {
             var isSelected = index == _viewModel.SelectedMenuIndex;
-            _navButtons[index].Background = isSelected
-                ? Application.Current.Resources["AccentSoftBrush"] as Brush
-                : Application.Current.Resources["SurfaceSoftBrush"] as Brush;
-            _navButtons[index].BorderBrush = isSelected
-                ? Application.Current.Resources["AccentBrush"] as Brush
-                : Application.Current.Resources["PanelBorderBrush"] as Brush;
+            WorkspaceControls.SelectNavigation(_navButtons[index], isSelected);
         }
     }
 
     private Button CreateNavButton(string icon, string title, int index)
     {
-        var button = new Button
-        {
-            Padding = new Thickness(8, 8, 8, 8),
-            MinHeight = 78,
-            CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(1),
-            BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
-            Background = Application.Current.Resources["SurfaceSoftBrush"] as Brush,
-            HorizontalAlignment = HorizontalAlignment.Stretch
-        };
-
-        var content = new StackPanel { Spacing = 4, HorizontalAlignment = HorizontalAlignment.Center };
-        var navIconHost = new Grid
-        {
-            Width = 36,
-            Height = 36,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        navIconHost.Children.Add(new Viewbox
-        {
-            Stretch = Stretch.Uniform,
-            Margin = new Thickness(1),
-            Child = new TextBlock
-            {
-                Text = icon,
-                FontSize = 24,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                TextAlignment = TextAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            }
-        });
-        content.Children.Add(navIconHost);
-        content.Children.Add(new TextBlock
-        {
-            Text = title,
-            FontSize = 11,
-            Opacity = 0.9,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 72,
-            TextAlignment = TextAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Center
-        });
-
-        button.Content = content;
+        var button = WorkspaceControls.Navigation(icon, title);
         button.Click += (_, _) => _viewModel.SelectedMenuIndex = index;
         _navButtons.Add(button);
         return button;
@@ -4647,44 +4635,24 @@ public sealed class MainWindow : Window
         _vmChipRefreshDebounceTimer?.Start();
     }
 
-    private string BuildVmChipStructureSignature()
-    {
-        var snapshot = _viewModel.AvailableVms
-            .Select(vm => vm.Name ?? string.Empty)
-            .ToArray();
-
-        return string.Join(";;", snapshot);
-    }
-
     private void RefreshVmChips()
     {
-        var structureSignature = BuildVmChipStructureSignature();
-        if (string.Equals(structureSignature, _vmChipRefreshSignature, StringComparison.Ordinal))
+        var vms = _viewModel.AvailableVms;
+        var running = vms.Count(vm => IsVmRunningState(vm.RuntimeState));
+        _fleetSummary.Text = $"{Environment.MachineName}   ·   {running} von {vms.Count} aktiv";
+        var children = _vmChipPanel.Children;
+        if (children.Count != vms.Count || vms.Where((vm, i) =>
+                children[i] is not Button button || !Equals(button.Tag, vm.Name)).Any())
         {
-            foreach (var child in _vmChipPanel.Children)
-            {
-                if (child is not Button chip || chip.Tag is not string vmName)
-                {
-                    continue;
-                }
-
-                var vm = _viewModel.AvailableVms.FirstOrDefault(item => string.Equals(item.Name, vmName, StringComparison.OrdinalIgnoreCase));
-                if (vm is not null)
-                {
-                    UpdateVmChipVisual(chip, vm);
-                }
-            }
-
-            UpdateVmChipNavigationButtons();
-            return;
+            _chipStates.Clear();
+            children.Clear();
+            foreach (var vm in vms)
+                children.Add(CreateVmChip(vm));
         }
-
-        _vmChipRefreshSignature = structureSignature;
-        _vmChipPanel.Children.Clear();
-
-        foreach (var vm in _viewModel.AvailableVms)
+        else
         {
-            _vmChipPanel.Children.Add(CreateVmChip(vm));
+            for (var i = 0; i < vms.Count; i++)
+                UpdateVmChipVisual((Button)children[i], vms[i]);
         }
 
         UpdateVmChipNavigationButtons();
@@ -4786,7 +4754,7 @@ public sealed class MainWindow : Window
                 VerticalAlignment = VerticalAlignment.Center
             });
 
-            var disconnectButton = CreateIconButton("⛔", "Disconnect", compact: true, onClick: async (_, _) =>
+            var disconnectButton = CreateIconButton("⛔", "Trennen", compact: true, onClick: async (_, _) =>
             {
                 await _viewModel.DisconnectAdapterByNameCommand.ExecuteAsync(adapter.Name);
             });
@@ -5001,6 +4969,12 @@ public sealed class MainWindow : Window
     private void UpdateVmChipVisual(Button chip, VmDefinition vm)
     {
         var isDark = IsDarkMode();
+        var state = new VmChipState(vm.Name, vm.DisplayLabel, vm.RuntimeState, vm.RuntimeSwitchName,
+            vm.MonitorStateText, vm.MonitorCpuText, vm.MonitorRamText,
+            string.Equals(_viewModel.SelectedVm?.Name, vm.Name, StringComparison.OrdinalIgnoreCase),
+            string.Equals(_viewModel.DefaultVmName, vm.Name, StringComparison.OrdinalIgnoreCase), isDark);
+        if (_chipStates.TryGetValue(chip, out var previous) && previous == state)
+            return;
 
         chip.BorderThickness = new Thickness(1);
         chip.BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush;
@@ -5015,18 +4989,7 @@ public sealed class MainWindow : Window
                 ? new SolidColorBrush(Windows.UI.Color.FromArgb(0xBA, 0x4D, 0xA6, 0x79))
                 : new SolidColorBrush(Windows.UI.Color.FromArgb(0xA6, 0x5E, 0xAF, 0x87));
         }
-        else if (IsVmOffState(vm.RuntimeState))
-        {
-            chip.Background = isDark
-                ? new SolidColorBrush(Windows.UI.Color.FromArgb(0x34, 0x67, 0x35, 0x3F))
-                : new SolidColorBrush(Windows.UI.Color.FromArgb(0x2C, 0xD4, 0x7E, 0x89));
-            chip.BorderBrush = isDark
-                ? new SolidColorBrush(Windows.UI.Color.FromArgb(0xB8, 0xB8, 0x5D, 0x6B))
-                : new SolidColorBrush(Windows.UI.Color.FromArgb(0xA8, 0xC2, 0x69, 0x79));
-        }
-
-        if (_viewModel.SelectedVm is not null
-            && string.Equals(_viewModel.SelectedVm.Name, vm.Name, StringComparison.OrdinalIgnoreCase))
+        if (state.Selected)
         {
             chip.BorderThickness = new Thickness(2);
             chip.BorderBrush = Application.Current.Resources["AccentBrush"] as Brush;
@@ -5050,7 +5013,8 @@ public sealed class MainWindow : Window
             Background = Application.Current.Resources["PanelBackgroundBrush"] as Brush,
             Child = new TextBlock
             {
-                Text = "🖥",
+                Text = "\uE7F4",
+                FontFamily = new FontFamily("Segoe MDL2 Assets"),
                 FontSize = 17,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -5058,9 +5022,7 @@ public sealed class MainWindow : Window
             }
         });
 
-        var isDefaultVm = string.Equals(vm.Name, _viewModel.DefaultVmName, StringComparison.OrdinalIgnoreCase);
-
-        if (isDefaultVm)
+        if (state.Default)
         {
             var defaultBadge = new Border
             {
@@ -5098,7 +5060,7 @@ public sealed class MainWindow : Window
 
         var subText = new TextBlock
         {
-            Text = $"{vm.RuntimeState} · {vm.RuntimeSwitchName}",
+            Text = $"{(IsVmRunningState(vm.RuntimeState) ? "Aktiv" : IsVmOffState(vm.RuntimeState) ? "Aus" : vm.RuntimeState)} · {vm.RuntimeSwitchName}",
             TextTrimming = TextTrimming.CharacterEllipsis,
             Opacity = 0.82,
             FontSize = 12,
@@ -5131,6 +5093,7 @@ public sealed class MainWindow : Window
         chipContent.Children.Add(textStack);
 
         chip.Content = chipContent;
+        _chipStates[chip] = state;
     }
 
     private void PopulateVmChipFlyout(MenuFlyout flyout, string vmName)
@@ -7194,23 +7157,8 @@ public sealed class MainWindow : Window
                 return;
             }
 
-            var targetDirectory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "HyperTool", "runtime-installers");
-            Directory.CreateDirectory(targetDirectory);
-
-            var fileName = ResolveInstallerFileName(
-                installerResult.InstallerDownloadUrl,
-                installerResult.InstallerFileName,
-                "usbipd-win-x64.msi");
-
-            var installerPath = System.IO.Path.Combine(targetDirectory, fileName);
-
-            _viewModel.PublishNotification($"Lade usbipd-win herunter: {fileName}", "Info");
-            using (var response = await RuntimeInstallerDownloadClient.GetAsync(installerResult.InstallerDownloadUrl, CancellationToken.None))
-            {
-                response.EnsureSuccessStatusCode();
-                await using var stream = new System.IO.FileStream(installerPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                await response.Content.CopyToAsync(stream);
-            }
+            var installerPath = await InstallerDownload.FetchAsync(installerResult.InstallerDownloadUrl,
+                installerResult.InstallerFileName!, installerResult.InstallerDigest, CancellationToken.None);
 
             var extension = System.IO.Path.GetExtension(installerPath);
             if (string.Equals(extension, ".msi", StringComparison.OrdinalIgnoreCase))
@@ -7404,25 +7352,6 @@ public sealed class MainWindow : Window
         }
     }
 
-    private static string ResolveInstallerFileName(string downloadUrl, string? fileName, string defaultFileName)
-    {
-        if (!string.IsNullOrWhiteSpace(fileName))
-        {
-            return fileName.Trim();
-        }
-
-        if (Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri))
-        {
-            var inferred = System.IO.Path.GetFileName(uri.LocalPath);
-            if (!string.IsNullOrWhiteSpace(inferred))
-            {
-                return inferred;
-            }
-        }
-
-        return defaultFileName;
-    }
-
     private void UpdateTitleBarAppearance()
     {
         try
@@ -7434,18 +7363,18 @@ public sealed class MainWindow : Window
 
             if (IsDarkMode())
             {
-                titleBar.BackgroundColor = Color.FromArgb(0xFF, 0x17, 0x1F, 0x3A);
+                titleBar.BackgroundColor = Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E);
                 titleBar.ForegroundColor = Color.FromArgb(0xFF, 0xE8, 0xF0, 0xFF);
-                titleBar.InactiveBackgroundColor = Color.FromArgb(0xFF, 0x14, 0x1A, 0x31);
+                titleBar.InactiveBackgroundColor = Color.FromArgb(0xFF, 0x0C, 0x11, 0x1B);
                 titleBar.InactiveForegroundColor = Color.FromArgb(0xFF, 0x98, 0xAE, 0xD3);
 
-                titleBar.ButtonBackgroundColor = Color.FromArgb(0xFF, 0x17, 0x1F, 0x3A);
+                titleBar.ButtonBackgroundColor = Color.FromArgb(0xFF, 0x15, 0x1F, 0x2E);
                 titleBar.ButtonForegroundColor = Color.FromArgb(0xFF, 0xE8, 0xF0, 0xFF);
-                titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0xFF, 0x22, 0x2D, 0x51);
+                titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D);
                 titleBar.ButtonHoverForegroundColor = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
                 titleBar.ButtonPressedBackgroundColor = Color.FromArgb(0xFF, 0x2A, 0x36, 0x61);
                 titleBar.ButtonPressedForegroundColor = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
-                titleBar.ButtonInactiveBackgroundColor = Color.FromArgb(0xFF, 0x14, 0x1A, 0x31);
+                titleBar.ButtonInactiveBackgroundColor = Color.FromArgb(0xFF, 0x0C, 0x11, 0x1B);
                 titleBar.ButtonInactiveForegroundColor = Color.FromArgb(0xFF, 0x98, 0xAE, 0xD3);
             }
             else

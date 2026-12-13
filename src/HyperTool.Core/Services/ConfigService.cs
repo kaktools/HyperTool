@@ -38,7 +38,7 @@ public sealed class ConfigService : IConfigService
             }
 
             var raw = File.ReadAllText(configPath);
-            var loaded = JsonSerializer.Deserialize<HyperToolConfig>(raw, SerializerOptions) ?? HyperToolConfig.CreateDefault();
+            var loaded = JsonSerializer.Deserialize<HyperToolConfig>(raw, SerializerOptions) ?? throw new JsonException("Leere Konfiguration.");
             var (validated, wasUpdated, notice) = ValidateAndNormalize(loaded);
 
             if (wasUpdated)
@@ -64,13 +64,13 @@ public sealed class ConfigService : IConfigService
                 Notice = notice
             };
         }
-        catch (Exception ex)
+        catch (JsonException ex)
         {
             var backupPath = TryBackupCorruptConfig(configPath);
             Log.Error(ex, "Failed to load config. Recreating default config at {ConfigPath}", configPath);
 
             var fallbackConfig = HyperToolConfig.CreateDefault();
-            var couldWriteFallback = TryWriteConfig(configPath, fallbackConfig);
+            var couldWriteFallback = backupPath is not null && TryWriteConfig(configPath, fallbackConfig);
             var backupNotice = string.IsNullOrWhiteSpace(backupPath)
                 ? string.Empty
                 : $" Defekte Sicherung: {backupPath}";
@@ -123,7 +123,7 @@ public sealed class ConfigService : IConfigService
             }
 
             var json = JsonSerializer.Serialize(config, SerializerOptions);
-            File.WriteAllText(configPath, json);
+            HyperTool.Services.AtomicConfigFile.Write(configPath, json);
             return true;
         }
         catch (Exception ex)

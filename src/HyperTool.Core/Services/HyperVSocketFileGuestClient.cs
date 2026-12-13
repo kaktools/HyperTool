@@ -1,5 +1,4 @@
 using HyperTool.Models;
-using System.Collections.Concurrent;
 using System.Text.Json;
 
 namespace HyperTool.Services;
@@ -11,7 +10,8 @@ public sealed class HyperVSocketFileGuestClient
         "control-file-service");
 
     private readonly PersistentHyperVConnection _connection;
-    private readonly ConcurrentDictionary<string, Task<HostFileServiceResponse>> _inflightByKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _sync = new();
+    private readonly Dictionary<(string Op, string Share, string Path), Task<HostFileServiceResponse>> _pending = new();
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -51,38 +51,45 @@ public sealed class HyperVSocketFileGuestClient
             request.RequestId = Guid.NewGuid().ToString("N");
         }
 
-        var key = BuildCoalesceKey(request);
-        if (_inflightByKey.TryGetValue(key, out var existingTask) && !existingTask.IsCompleted)
+        cancellationToken.ThrowIfCancellationRequested();
+        var operation = request.Operation.Trim().ToLowerInvariant();
+        if (operation is not ("metadata" or "list-directory" or "list-shares" or "ping"))
         {
-            HyperVSocketConnectionMetrics.OnRequestCoalesced();
-            return existingTask;
+            // A read following a mutation must not join an older metadata request.
+            if (!CanReplay(operation))
+            {
+                lock (_sync) _pending.Clear();
+            }
+            return SendCoreAsync(request, cancellationToken);
         }
 
-        var startedTask = SendCoreAsync(request, cancellationToken);
-        if (!_inflightByKey.TryAdd(key, startedTask))
+        var key = (operation, request.ShareId, request.RelativePath);
+        lock (_sync)
         {
-            if (_inflightByKey.TryGetValue(key, out var inflightTask) && !inflightTask.IsCompleted)
+            if (_pending.TryGetValue(key, out var existing) && !existing.IsCompleted)
             {
                 HyperVSocketConnectionMetrics.OnRequestCoalesced();
-                return inflightTask;
+                return existing.WaitAsync(cancellationToken);
             }
 
-            _inflightByKey[key] = startedTask;
+            // Only the transport timeout governs a shared operation. Each waiter can cancel independently.
+            var task = SendCoreAsync(request, CancellationToken.None);
+            _pending[key] = task;
+            _ = task.ContinueWith(completed =>
+            {
+                _ = completed.Exception;
+                lock (_sync)
+                {
+                    if (_pending.TryGetValue(key, out var current) && ReferenceEquals(completed, current))
+                        _pending.Remove(key);
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return task.WaitAsync(cancellationToken);
         }
-
-        SafeFireAndForget.Run(
-            startedTask,
-            onError: _ => { },
-            operation: "file-request-coalesce-cleanup");
-
-        _ = startedTask.ContinueWith(
-            _ => _inflightByKey.TryRemove(key, out _),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-
-        return startedTask;
     }
+
+    internal static bool CanReplay(string operation) =>
+        operation is "metadata" or "list-directory" or "list-shares" or "ping" or "read-file";
 
     private async Task<HostFileServiceResponse> SendCoreAsync(HostFileServiceRequest request, CancellationToken cancellationToken)
     {
@@ -90,7 +97,7 @@ public sealed class HyperVSocketFileGuestClient
         linkedCts.CancelAfter(TimeSpan.FromMilliseconds(8000));
 
         var payload = JsonSerializer.Serialize(request, SerializerOptions);
-        var responsePayload = await _connection.SendAndReceiveLineAsync(payload, linkedCts.Token);
+        var responsePayload = await _connection.SendAndReceiveLineAsync(payload, linkedCts.Token, allowReplay: CanReplay(request.Operation));
 
         if (string.IsNullOrWhiteSpace(responsePayload))
         {
@@ -105,22 +112,5 @@ public sealed class HyperVSocketFileGuestClient
             : response.RequestId;
 
         return response;
-    }
-
-    private static string BuildCoalesceKey(HostFileServiceRequest request)
-    {
-        var op = (request.Operation ?? string.Empty).Trim().ToLowerInvariant();
-        var shareId = (request.ShareId ?? string.Empty).Trim().ToLowerInvariant();
-        var relative = (request.RelativePath ?? string.Empty).Trim().ToLowerInvariant();
-        var target = (request.TargetRelativePath ?? string.Empty).Trim().ToLowerInvariant();
-        var offset = request.Offset;
-        var length = request.Length;
-
-        if (op is "metadata" or "list-directory" or "list-shares" or "ping")
-        {
-            return $"{op}|{shareId}|{relative}";
-        }
-
-        return $"{op}|{shareId}|{relative}|{target}|{offset}|{length}|{request.RequestId}";
     }
 }

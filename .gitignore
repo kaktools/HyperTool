@@ -36,3 +36,10 @@ build-guest.bat
 build-host.bat
 build-installer-guest.bat
 build-installer-host.bat
+
+# Local packaging, helper scripts, private solutions and test output
+*.bat
+*.[bB][aA][tT]
+*.local.sln
+TestResults/
+*.log

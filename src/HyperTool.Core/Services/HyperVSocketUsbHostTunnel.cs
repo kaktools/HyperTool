@@ -71,7 +71,8 @@ public sealed class HyperVSocketUsbHostTunnel : IDisposable
 
         _listener = listener;
         _cts = new CancellationTokenSource();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var lifetime = _cts.Token;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(lifetime));
         IsRunning = true;
     }
 
@@ -91,7 +92,7 @@ public sealed class HyperVSocketUsbHostTunnel : IDisposable
 
                 hyperVClient = await _listener.AcceptAsync(cancellationToken);
                 consecutiveAcceptFailures = 0;
-                _ = Task.Run(() => HandleClientAsync(hyperVClient, cancellationToken), cancellationToken);
+                SafeFireAndForget.Run(HandleClientAsync(hyperVClient, cancellationToken), operation: "usb-host-tunnel-client");
             }
             catch (OperationCanceledException)
             {
@@ -146,10 +147,7 @@ public sealed class HyperVSocketUsbHostTunnel : IDisposable
             using var tcpClient = await ConnectLocalUsbipWithRetryAsync(cancellationToken);
             await using var tcpStream = tcpClient.GetStream();
 
-            var toTcpTask = hyperVStream.CopyToAsync(tcpStream, cancellationToken);
-            var fromTcpTask = tcpStream.CopyToAsync(hyperVStream, cancellationToken);
-
-            await Task.WhenAll(toTcpTask, fromTcpTask);
+            await UsbStreamRelay.RunAsync(hyperVStream, tcpStream, cancellationToken);
         }
         catch (OperationCanceledException)
         {

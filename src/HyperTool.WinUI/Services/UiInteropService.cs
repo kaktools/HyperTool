@@ -31,6 +31,10 @@ public sealed class UiInteropService : IUiInteropService
         Windows.ApplicationModel.DataTransfer.Clipboard.Flush();
     }
 
+    public bool ConfirmDestructiveAction(string title, string message) =>
+        NativeMessageBox.Show(message, title, NativeMessageBoxButtons.YesNoDefaultNo,
+            NativeMessageBoxIcon.Warning) == NativeMessageBoxResult.Yes;
+
     public void ShowInfoMessage(string title, string message)
     {
         NativeMessageBox.Show(

@@ -41,9 +41,15 @@ public sealed class HyperVSocketUsbChangeNotificationGuestSubscriber
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        // Synchronous connect — consistent with other HyperV Socket guest clients.
         var endpoint = new HyperVSocketEndPoint(HyperVSocketUsbTunnelDefaults.VmIdParent, _serviceId);
-        socket.Connect(endpoint);
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+            // AF_HYPERV uses Connect on the subscriber worker. Dispose interrupts a stalled connect.
+            using var registration = deadline.Token.Register(socket.Dispose);
+            socket.Connect(endpoint);
+            deadline.Token.ThrowIfCancellationRequested();
+        }
         onConnected?.Invoke();
 
         await using var stream = new NetworkStream(socket, ownsSocket: true);
@@ -69,7 +75,7 @@ public sealed class HyperVSocketUsbChangeNotificationGuestSubscriber
         }
     }
 
-    private static bool TryParseUsbShareChangedEvent(string line, out UsbChangeNotificationEnvelope notification)
+    internal static bool TryParseUsbShareChangedEvent(string line, out UsbChangeNotificationEnvelope notification)
     {
         notification = new UsbChangeNotificationEnvelope();
 

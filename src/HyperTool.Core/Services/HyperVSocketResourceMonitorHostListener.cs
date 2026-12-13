@@ -45,7 +45,8 @@ public sealed class HyperVSocketResourceMonitorHostListener : IDisposable
 
         _listener = listener;
         _cts = new CancellationTokenSource();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var lifetime = _cts.Token;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(lifetime));
         IsRunning = true;
     }
 
@@ -97,11 +98,12 @@ public sealed class HyperVSocketResourceMonitorHostListener : IDisposable
             var sourceVmId = TryGetRemoteVmId(socket);
             await using var stream = new NetworkStream(socket, ownsSocket: true);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 512, leaveOpen: false);
+            var messages = new BoundedLineReader(reader, 256 * 1024);
 
             string? line;
             try
             {
-                line = await reader.ReadLineAsync(cancellationToken);
+                line = await messages.ReadLineAsync(cancellationToken);
             }
             catch
             {
@@ -118,7 +120,7 @@ public sealed class HyperVSocketResourceMonitorHostListener : IDisposable
                 var packet = JsonSerializer.Deserialize<ResourceMonitorPacket>(line.Trim(), PacketJsonOptions);
                 if (packet is not null)
                 {
-                    if (string.IsNullOrWhiteSpace(packet.SourceVmId) && !string.IsNullOrWhiteSpace(sourceVmId))
+                    if (!string.IsNullOrWhiteSpace(sourceVmId))
                     {
                         packet.SourceVmId = sourceVmId;
                     }

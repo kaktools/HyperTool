@@ -35,7 +35,6 @@ public partial class MainViewModel : ViewModelBase
     private static readonly TimeSpan VmOffDetachTransientSuppressionAfterReload = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan GuestDisconnectDetachTransientSuppressionAfterReload = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan GuestNetworkDiagnosticsFreshness = TimeSpan.FromSeconds(20);
-    private static readonly TimeSpan UsbMetadataBusAliasTtl = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan VmAutoDetachDelayAfterVmStop = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan UsbStaleExportHintEscalationWindow = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan UsbDisconnectRecoveryProbeInterval = TimeSpan.FromSeconds(2);
@@ -225,6 +224,7 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty]
     private string _installerFileName = string.Empty;
+    private string? _installerDigest;
 
     [ObservableProperty]
     private bool _updateInstallAvailable;
@@ -338,7 +338,7 @@ public partial class MainViewModel : ViewModelBase
             var latest = LatestNotification;
             if (latest is null)
             {
-                return "Keine Notifications";
+                return "Noch keine Meldungen";
             }
 
             var text = $"[{latest.Timestamp:HH:mm:ss}] [{latest.Level}] {latest.Message}";
@@ -494,8 +494,6 @@ public partial class MainViewModel : ViewModelBase
     private readonly SemaphoreSlim _guestVmNetworkCommandGate = new(1, 1);
     private readonly HashSet<string> _usbAutoShareDeviceKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, UsbDeviceMetadataEntry> _usbDeviceMetadataByKey = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, UsbDeviceMetadataEntry> _usbMetadataBusAliasByKey = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTimeOffset> _usbMetadataBusAliasExpiresUtc = new(StringComparer.OrdinalIgnoreCase);
     private DateTimeOffset _lastTrayUsbMaintenanceRefreshUtc = DateTimeOffset.MinValue;
     private IReadOnlyList<UsbIpDeviceInfo> _lastFullUsbInventorySnapshot = [];
     private bool _usbHardwareIdentityMigrationCompleted;
@@ -514,7 +512,6 @@ public partial class MainViewModel : ViewModelBase
     private readonly Queue<double> _hostCpuHistory = new();
     private readonly Queue<double> _hostRamPressureHistory = new();
     private readonly Dictionary<string, string> _checkpointDescriptionOverridesByKey = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly HttpClient UpdateDownloadClient = new();
     private int _uiNumLockWatcherIntervalSeconds = 30;
     private bool _lastAppliedDebugLoggingEnabled;
     private int _usbAutoDetachRetryAttempts = DefaultStaleUsbDetachRetryThreshold;
@@ -670,8 +667,6 @@ public partial class MainViewModel : ViewModelBase
         _usbHardwareIdentityMigrationCompleted = configResult.Config.Usb.HardwareIdentityMigrationCompleted;
         _usbConfigResetMigrationApplied = configResult.Config.Usb.UsbConfigResetMigrationApplied;
         _usbDeviceMetadataByKey.Clear();
-        _usbMetadataBusAliasByKey.Clear();
-        _usbMetadataBusAliasExpiresUtc.Clear();
         LoadCheckpointDescriptionOverrides(configResult.Config);
         foreach (var metadata in configResult.Config.Usb.DeviceMetadata)
         {
@@ -706,8 +701,6 @@ public partial class MainViewModel : ViewModelBase
         {
             _usbAutoShareDeviceKeys.Clear();
             _usbDeviceMetadataByKey.Clear();
-            _usbMetadataBusAliasByKey.Clear();
-            _usbMetadataBusAliasExpiresUtc.Clear();
             _usbHardwareIdentityMigrationCompleted = true;
             _usbConfigResetMigrationApplied = true;
             PersistUsbAutoShareConfig();
@@ -2026,15 +2019,7 @@ public partial class MainViewModel : ViewModelBase
         await RefreshVmStatusAsync();
     }
 
-    private async Task TurnOffSelectedVmAsync()
-    {
-        await ExecuteBusyActionAsync("VM wird hart ausgeschaltet...", async token =>
-        {
-            await _hyperVService.TurnOffVmAsync(SelectedVm!.Name, token);
-            AddNotification($"VM '{SelectedVm.Name}' hart ausgeschaltet.", "Warning");
-        });
-        await RefreshVmStatusAsync();
-    }
+    private Task TurnOffSelectedVmAsync() => TurnOffVmByNameAsync(SelectedVm?.Name);
 
     private async Task RestartSelectedVmAsync()
     {
@@ -4415,6 +4400,10 @@ public partial class MainViewModel : ViewModelBase
 
     private async Task UnbindAllUsbDevicesAsync()
     {
+        if (!_uiInteropService.ConfirmDestructiveAction("Alle USB-Freigaben aufheben",
+            "Alle USB-Freigaben auf diesem Host aufheben? Das betrifft auch Geräte in anderen VMs."))
+            return;
+
         if (!IsProcessElevated())
         {
             AddNotification("UAC wird angefordert für USB Unbind All...", "Info");
@@ -6314,19 +6303,6 @@ public partial class MainViewModel : ViewModelBase
     public IReadOnlyList<UsbDeviceMetadataEntry> GetUsbDeviceMetadataSnapshot()
     {
         var metadataByKey = new Dictionary<string, UsbDeviceMetadataEntry>(StringComparer.OrdinalIgnoreCase);
-        var now = DateTimeOffset.UtcNow;
-
-        var expiredAliasKeys = _usbMetadataBusAliasExpiresUtc
-            .Where(entry => entry.Value <= now)
-            .Select(entry => entry.Key)
-            .ToList();
-
-        foreach (var expiredAliasKey in expiredAliasKeys)
-        {
-            _usbMetadataBusAliasExpiresUtc.Remove(expiredAliasKey);
-            _usbMetadataBusAliasByKey.Remove(expiredAliasKey);
-        }
-
         foreach (var entry in _usbDeviceMetadataByKey.Values)
         {
             var normalizedKey = (entry.DeviceKey ?? string.Empty).Trim();
@@ -6392,24 +6368,12 @@ public partial class MainViewModel : ViewModelBase
             }
 
             var busKey = "busid:" + device.BusId.Trim();
-            _usbMetadataBusAliasByKey[busKey] = new UsbDeviceMetadataEntry
+            metadataByKey[busKey] = new UsbDeviceMetadataEntry
             {
                 DeviceKey = busKey,
                 CustomName = normalizedName,
                 Comment = normalizedComment,
                 BlockInGuest = metadata.BlockInGuest
-            };
-            _usbMetadataBusAliasExpiresUtc[busKey] = now + UsbMetadataBusAliasTtl;
-        }
-
-        foreach (var alias in _usbMetadataBusAliasByKey.Values)
-        {
-            metadataByKey[alias.DeviceKey] = new UsbDeviceMetadataEntry
-            {
-                DeviceKey = alias.DeviceKey,
-                CustomName = alias.CustomName,
-                Comment = alias.Comment,
-                BlockInGuest = alias.BlockInGuest
             };
         }
 
@@ -6421,6 +6385,7 @@ public partial class MainViewModel : ViewModelBase
     public IReadOnlyList<UsbDeviceHostDescriptionEntry> GetUsbDeviceDescriptionSnapshot()
     {
         var descriptionsByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var hardwareByBus = new Dictionary<string, UsbIpDeviceInfo>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var device in UsbDevices)
         {
@@ -6437,6 +6402,7 @@ public partial class MainViewModel : ViewModelBase
                 if (!descriptionsByKey.ContainsKey(busKey))
                 {
                     descriptionsByKey[busKey] = description;
+                    hardwareByBus[busKey] = device;
                 }
             }
 
@@ -6456,6 +6422,8 @@ public partial class MainViewModel : ViewModelBase
             .Select(pair => new UsbDeviceHostDescriptionEntry
             {
                 DeviceKey = pair.Key,
+                HardwareIdentityKey = hardwareByBus.TryGetValue(pair.Key, out var device) ? UsbAutoConnectPolicy.Hardware(device) : null,
+                DeviceIdentityKey = device?.DeviceIdentityKey,
                 Description = pair.Value
             })
             .OrderBy(entry => entry.DeviceKey, StringComparer.OrdinalIgnoreCase)
@@ -6601,37 +6569,6 @@ public partial class MainViewModel : ViewModelBase
         {
             message = "Keine Änderungen an USB-Metadaten.";
             return false;
-        }
-
-        if (!hasMetadata)
-        {
-            var busAliasKeysToRemove = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            if (!string.IsNullOrWhiteSpace(device.BusId))
-            {
-                busAliasKeysToRemove.Add("busid:" + device.BusId.Trim());
-            }
-
-            foreach (var runtimeDevice in UsbDevices)
-            {
-                if (runtimeDevice is null || string.IsNullOrWhiteSpace(runtimeDevice.BusId))
-                {
-                    continue;
-                }
-
-                var runtimeKey = BuildUsbDeviceIdentityKey(runtimeDevice);
-                if (!string.IsNullOrWhiteSpace(runtimeKey)
-                    && string.Equals(runtimeKey, key, StringComparison.OrdinalIgnoreCase))
-                {
-                    busAliasKeysToRemove.Add("busid:" + runtimeDevice.BusId.Trim());
-                }
-            }
-
-            foreach (var busAliasKey in busAliasKeysToRemove)
-            {
-                _usbMetadataBusAliasByKey.Remove(busAliasKey);
-                _usbMetadataBusAliasExpiresUtc.Remove(busAliasKey);
-            }
         }
 
         device.DeviceIdentityKey = key;
@@ -7849,7 +7786,12 @@ public partial class MainViewModel : ViewModelBase
         await _guestVmNetworkCommandGate.WaitAsync(cancellationToken);
         try
         {
-            var resolution = await ResolveVmForGuestNetworkCommandAsync(sourceVmId, guestComputerName, cancellationToken);
+            // Resolve a mutation against live inventory, even if a VM name is cached.
+            var liveVm = await _hyperVService.GetVmByIdAsync(sourceVmId, cancellationToken);
+            var resolution = liveVm is not null && !string.IsNullOrWhiteSpace(liveVm.Name)
+                && string.Equals(NormalizeVmId(liveVm.VmId), NormalizeVmId(sourceVmId), StringComparison.OrdinalIgnoreCase)
+                ? new GuestVmNetworkCommandVmResolution(true, liveVm.Name, liveVm.VmId, "", "")
+                : new GuestVmNetworkCommandVmResolution(false, "", "", "vm_not_found", "VM am Socket nicht gefunden.");
             if (!resolution.Success)
             {
                 return new GuestVmNetworkSwitchCommandResult
@@ -8025,7 +7967,7 @@ public partial class MainViewModel : ViewModelBase
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(normalizedGuestComputerName))
+        if (string.IsNullOrWhiteSpace(normalizedSourceVmId) && !string.IsNullOrWhiteSpace(normalizedGuestComputerName))
         {
             runtimeVms ??= await _hyperVService.GetVmsAsync(cancellationToken);
             var adaptersByVmName = await _hyperVService.GetAllVmNetworkAdaptersAsync(cancellationToken);
@@ -8144,7 +8086,7 @@ public partial class MainViewModel : ViewModelBase
         var guestMatch = !string.IsNullOrWhiteSpace(guestComputerName)
                          && string.Equals(guestComputerName, _cachedGuestVmResolutionGuestComputerName, StringComparison.OrdinalIgnoreCase);
 
-        if (!sourceMatch && !guestMatch)
+        if (!string.IsNullOrWhiteSpace(sourceVmId) ? !sourceMatch : !guestMatch)
         {
             return false;
         }
@@ -9766,8 +9708,6 @@ public partial class MainViewModel : ViewModelBase
                 {
                     _usbAutoShareDeviceKeys.Clear();
                     _usbDeviceMetadataByKey.Clear();
-                    _usbMetadataBusAliasByKey.Clear();
-                    _usbMetadataBusAliasExpiresUtc.Clear();
                     _usbHardwareIdentityMigrationCompleted = true;
                     _usbConfigResetMigrationApplied = true;
                     PersistUsbAutoShareConfig();
@@ -10395,8 +10335,6 @@ public partial class MainViewModel : ViewModelBase
             _usbConfigResetMigrationApplied = config.Usb.UsbConfigResetMigrationApplied;
 
             _usbDeviceMetadataByKey.Clear();
-            _usbMetadataBusAliasByKey.Clear();
-            _usbMetadataBusAliasExpiresUtc.Clear();
             LoadCheckpointDescriptionOverrides(config);
             foreach (var metadata in config.Usb.DeviceMetadata)
             {
@@ -10437,8 +10375,6 @@ public partial class MainViewModel : ViewModelBase
             {
                 _usbAutoShareDeviceKeys.Clear();
                 _usbDeviceMetadataByKey.Clear();
-                _usbMetadataBusAliasByKey.Clear();
-                _usbMetadataBusAliasExpiresUtc.Clear();
                 _usbHardwareIdentityMigrationCompleted = true;
                 _usbConfigResetMigrationApplied = true;
                 PersistUsbAutoShareConfig();
@@ -10656,6 +10592,10 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
+        if (!_uiInteropService.ConfirmDestructiveAction("VM sofort ausschalten",
+            $"„{vmName}“ ohne Herunterfahren ausschalten? Ungespeicherte Daten gehen verloren."))
+            return;
+
         await ExecuteBusyActionAsync($"VM '{vmName}' wird hart ausgeschaltet...", async token =>
         {
             await _hyperVService.TurnOffVmAsync(vmName, token);
@@ -10747,6 +10687,7 @@ public partial class MainViewModel : ViewModelBase
             ReleaseUrl = result.ReleaseUrl ?? string.Empty;
             InstallerDownloadUrl = result.InstallerDownloadUrl ?? string.Empty;
             InstallerFileName = result.InstallerFileName ?? string.Empty;
+            _installerDigest = result.InstallerDigest;
             UpdateInstallAvailable = result.HasUpdate && !string.IsNullOrWhiteSpace(InstallerDownloadUrl);
 
             if (!result.Success)
@@ -10757,7 +10698,7 @@ public partial class MainViewModel : ViewModelBase
 
             if (result.HasUpdate && !UpdateInstallAvailable)
             {
-                AddNotification("Update gefunden, aber kein Installer-Asset im Release erkannt. Bitte Release-Seite öffnen.", "Warning");
+                AddNotification("Update gefunden, aber kein passendes Setup mit SHA-256 gefunden. Bitte Release-Seite öffnen.", "Warning");
             }
 
             if (isStartupCheck && UpdateInstallAvailable)
@@ -10791,19 +10732,7 @@ public partial class MainViewModel : ViewModelBase
 
         await ExecuteBusyActionAsync("Update wird heruntergeladen...", async token =>
         {
-            var targetDirectory = Path.Combine(Path.GetTempPath(), "HyperTool", "updates");
-            Directory.CreateDirectory(targetDirectory);
-
-            var fileName = ResolveInstallerFileName(InstallerDownloadUrl, InstallerFileName);
-            var installerPath = Path.Combine(targetDirectory, fileName);
-
-            using var response = await UpdateDownloadClient.GetAsync(InstallerDownloadUrl, token);
-            response.EnsureSuccessStatusCode();
-
-            await using (var fileStream = new FileStream(installerPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                await response.Content.CopyToAsync(fileStream, token);
-            }
+            var installerPath = await InstallerDownload.FetchAsync(InstallerDownloadUrl, InstallerFileName, _installerDigest, token);
 
             AddNotification($"Installer heruntergeladen: {installerPath}", "Success");
 
@@ -10816,25 +10745,6 @@ public partial class MainViewModel : ViewModelBase
             AddNotification("Installer gestartet. HyperTool wird beendet.", "Info");
             _uiInteropService.ShutdownApplication();
         });
-    }
-
-    private static string ResolveInstallerFileName(string downloadUrl, string? fileName)
-    {
-        if (!string.IsNullOrWhiteSpace(fileName))
-        {
-            return fileName.Trim();
-        }
-
-        if (Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri))
-        {
-            var name = Path.GetFileName(uri.LocalPath);
-            if (!string.IsNullOrWhiteSpace(name))
-            {
-                return name;
-            }
-        }
-
-        return "HyperTool-Setup.exe";
     }
 
     private static string NormalizeGitHubOwnerForUpdate(string? owner)

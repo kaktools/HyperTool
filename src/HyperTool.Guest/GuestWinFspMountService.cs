@@ -716,17 +716,8 @@ internal sealed class HyperToolRpcFileSystem : FileSystemBase
             return MapErrorCode(response.ErrorCode);
         }
 
-        var metadataResponse = SendRequest(new HostFileServiceRequest
-        {
-            Operation = "metadata",
-            RelativePath = node.RelativePath
-        });
-
-        if (metadataResponse.Success)
-        {
-            FillFileInfo(metadataResponse, ref FileInfo);
-        }
-
+        // write-file already returns the size and timestamp after flushing.
+        FillFileInfo(response, ref FileInfo);
         BytesTransferred = Length;
         return STATUS_SUCCESS;
     }
@@ -1101,9 +1092,19 @@ internal sealed class HyperToolRpcFileSystem : FileSystemBase
 
         request.ShareId = shareId;
         request.RelativePath = translatedRelativePath;
-        if (!string.IsNullOrWhiteSpace(request.TargetRelativePath)
-            && TryResolveShareRequestPath(request.TargetRelativePath, out _, out var translatedTarget, out _))
+        if (request.Operation == "move")
         {
+            if (!TryResolveShareRequestPath(request.TargetRelativePath, out var targetShare, out var translatedTarget, out _)
+                || !string.Equals(shareId, targetShare, StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrEmpty(translatedTarget))
+            {
+                return new HostFileServiceResponse
+                {
+                    RequestId = request.RequestId,
+                    ErrorCode = "invalid-path",
+                    ErrorMessage = "Verschieben ist nur innerhalb derselben Freigabe möglich."
+                };
+            }
             request.TargetRelativePath = translatedTarget;
         }
         request.RequestId = string.IsNullOrWhiteSpace(request.RequestId)

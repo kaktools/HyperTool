@@ -317,21 +317,23 @@ internal static class GuestConfigService
 
             var schemaVersionBeforeNormalize = loaded.ConfigSchemaVersion;
             var refreshMergingBeforeNormalize = loaded.Usb?.EnableRefreshRequestMerging == true;
-            var backgroundCommunicationBeforeNormalize = loaded.Usb?.BackgroundCommunicationEnabled == true;
 
             Normalize(loaded);
 
             if (schemaVersionBeforeNormalize != loaded.ConfigSchemaVersion
-                || refreshMergingBeforeNormalize
-                || backgroundCommunicationBeforeNormalize)
+                || refreshMergingBeforeNormalize)
             {
-                Write(configPath, loaded);
+                try { Write(configPath, loaded); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Debug.WriteLine($"Normalisierte Konfiguration konnte nicht gespeichert werden. {ex.Message}");
+                }
             }
 
             created = false;
             return loaded;
         }
-        catch (Exception ex)
+        catch (JsonException ex)
         {
             var backupPath = TryBackupBrokenConfig(configPath);
             var fallback = new GuestConfig();
@@ -339,7 +341,7 @@ internal static class GuestConfigService
 
             try
             {
-                Write(configPath, fallback);
+                if (backupPath is not null) Write(configPath, fallback);
             }
             catch
             {
@@ -367,7 +369,7 @@ internal static class GuestConfigService
 
         var serializableConfig = CreateSerializableConfig(config);
         var json = JsonSerializer.Serialize(serializableConfig, SerializerOptions);
-        File.WriteAllText(configPath, json);
+        HyperTool.Services.AtomicConfigFile.Write(configPath, json);
     }
 
     private static string? TryBackupBrokenConfig(string configPath)

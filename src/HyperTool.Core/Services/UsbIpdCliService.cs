@@ -1011,7 +1011,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         }
     }
 
-    private static IReadOnlyList<UsbIpDeviceInfo> ParseRemoteUsbList(string output)
+    internal static IReadOnlyList<UsbIpDeviceInfo> ParseRemoteUsbList(string output)
     {
         if (string.IsNullOrWhiteSpace(output))
         {

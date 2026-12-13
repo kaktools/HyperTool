@@ -50,7 +50,8 @@ public sealed class HyperVSocketSharedFolderCatalogHostListener : IDisposable
 
         _listener = listener;
         _cts = new CancellationTokenSource();
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        var lifetime = _cts.Token;
+        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(lifetime));
         IsRunning = true;
     }
 
@@ -116,6 +117,7 @@ public sealed class HyperVSocketSharedFolderCatalogHostListener : IDisposable
         {
             await using var stream = new NetworkStream(socket, ownsSocket: true);
             using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
+            var messages = new BoundedLineReader(reader, 256 * 1024);
             await using var writer = new StreamWriter(stream, Encoding.UTF8, bufferSize: 1024, leaveOpen: false)
             {
                 NewLine = "\n"
@@ -126,7 +128,7 @@ public sealed class HyperVSocketSharedFolderCatalogHostListener : IDisposable
                 string? line;
                 try
                 {
-                    line = await reader.ReadLineAsync(cancellationToken);
+                    line = await messages.ReadLineAsync(cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {

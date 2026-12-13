@@ -32,7 +32,7 @@ public sealed class PersistentHyperVConnection : IAsyncDisposable, IDisposable
 
     public bool IsConnected => _socket is { Connected: true };
 
-    public async Task<string?> SendAndReceiveLineAsync(string requestLine, CancellationToken cancellationToken)
+    public async Task<string?> SendAndReceiveLineAsync(string requestLine, CancellationToken cancellationToken, bool allowReplay = true)
     {
         await _ioGate.WaitAsync(cancellationToken);
         try
@@ -57,9 +57,12 @@ public sealed class PersistentHyperVConnection : IAsyncDisposable, IDisposable
 
                     throw new IOException("Hyper-V connection closed by remote host.");
                 }
-                catch (Exception ex) when (attempt < 2 && IsConnectionFault(ex))
+                catch (Exception ex) when (IsConnectionFault(ex))
                 {
+                    // A late reply must never be consumed by the next request.
                     FaultConnection(ex);
+                    if (!allowReplay || attempt == 2 || cancellationToken.IsCancellationRequested)
+                        throw;
                 }
             }
 
@@ -90,9 +93,12 @@ public sealed class PersistentHyperVConnection : IAsyncDisposable, IDisposable
                     await _writer.FlushAsync(token);
                     return;
                 }
-                catch (Exception ex) when (attempt < 2 && IsConnectionFault(ex))
+                catch (Exception ex) when (IsConnectionFault(ex))
                 {
+                    // A late reply must never be consumed by the next request.
                     FaultConnection(ex);
+                    if (attempt == 2 || cancellationToken.IsCancellationRequested)
+                        throw;
                 }
             }
         }

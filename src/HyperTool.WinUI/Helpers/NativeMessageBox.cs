@@ -5,6 +5,7 @@ namespace HyperTool.WinUI.Helpers;
 internal enum NativeMessageBoxButtons : uint
 {
     Ok = 0x00000000,
+    YesNoDefaultNo = 0x00000104,
     YesNoCancel = 0x00000003
 }
 

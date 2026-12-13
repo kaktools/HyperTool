@@ -1,169 +1,114 @@
-﻿# HyperTool
+﻿# HyperTool für Hyper-V
 
-HyperTool ist ein WinUI-3 Toolset für Hyper-V-Host und Windows-Guest mit Fokus auf schnelle VM-/Netzwerkaktionen und USB/IP-Workflows.
+Mit HyperTool verwaltest du virtuelle Maschinen auf dem Windows-Host und nutzt USB-Geräte und freigegebene Ordner im Gast. Host und WinUI-Gast tauschen Status und Steuerbefehle über Hyper-V-Sockets aus. Häufige Aktionen erreichst du direkt über das Tray.
 
-## Aktueller Release-Stand
+**[Version 3.0.1 herunterladen](https://github.com/kaktools/HyperTool/releases/tag/v3.0.1)** · [Änderungen](RELEASE_NOTES.md) · [USB und Auto-Connect](docs/USB-3.0.1.md) · [Architektur und Tests](docs/V3-Analyse.md)
 
-- Version: **v2.7.2**
-- Windows-Shutdown für Host und Guest verbessert: SessionEnding hält HyperTool jetzt länger aktiv, damit USB-Detach/Unshare sauber abgeschlossen werden kann.
-- USB-Cleanup beim Herunterfahren läuft im sicheren Shutdown-Modus ohne späte Elevation-/Service-Starts; dadurch treten PowerShell-/sc.exe-Fehler beim Windows-Exit seltener auf.
-- Geräte werden beim direkten Windows-Herunterfahren zuverlässiger freigegeben und sind danach schneller wieder für Attach in anderen VMs verfügbar.
-- Hyper-V VM-Sichtbarkeit im Host robuster: bei temporär leeren Antworten greift ein erweiterter Retry-/Cache-Fallback, damit VM-Listen seltener leer bleiben.
-- Performance bei vielen VMs bleibt optimiert: VM-ID-basierte Einzelabfragen und gezielter Tray-Refresh statt unnötiger Vollabfragen.
-- Guest->Host Netzwerkwechsel aktualisiert Host-Menübereich Netzwerk & Adapter, Status-Chips und Tasktray konsistent.
-- Guest USB-Zustände sind klarer erkennbar: Connected, Attached und Busy werden als deutlich sichtbare Status-Badges hervorgehoben.
-- Host-Diagnose-Refresh bei schnellen USB Connect/Disconnect-Bursts ist robuster: dedupliziert pro Geräte-/VM-Scope statt globalem Weg-Canceln.
-- Neuer dedizierter VM-Clone-Flow im Host: ausgewählte VM als Kopie klonen (Export+Import als geführter Ablauf).
-- VM-Transfer-Audit ergänzt: Export/Import/Clone schreiben deterministische Operations-Reports für Verifikation und Troubleshooting.
-- Hinweisdialog beim ersten Start nach Update auf den aktuellen Release-Stand angepasst.
+| Installation | Download für Windows |
+|---|---|
+| Auf dem Hyper-V-Host | [HyperTool Host · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.1/HyperTool-Setup-3.0.1.exe) |
+| In einer 64-Bit-VM | [HyperTool Guest · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.1/HyperTool-Guest-Setup-3.0.1.exe) |
 
-## Projekte
+Die Installer sind unsigniert. Mit `Get-FileHash -Algorithm SHA256 <Dateipfad>` kannst du den Download mit den [SHA-256-Prüfsummen](https://github.com/kaktools/HyperTool/releases/download/v3.0.1/SHA256SUMS.txt) vergleichen.
 
-- HyperTool (Host): Hyper-V Steuerung, Netzwerk, Snapshots, USB-Share und Shared-Folder-Katalog.
-- HyperTool Guest: USB-Client sowie Shared-Folder-Mounting gegen Host-Freigaben.
-- HyperTool Guestx86 (Legacy WPF): x86-Guest-App für ältere Windows-Systeme, inklusive USB, Shared Folder, Theme und Tray-Menü.
-- Gemeinsame Basis in HyperTool.Core.
+| Host · VM-Verwaltung | Gast · USB-Geräte |
+|---|---|
+| [![HyperTool Host in dunkler Darstellung](docs/V3-WinUI-dark.png)](docs/V3-WinUI-dark.png) | [![HyperTool Guest in heller Darstellung](docs/V3-Guest-light.png)](docs/V3-Guest-light.png) |
 
-## Funktionen
+Beispieldaten aus V3. Weitere Ansichten zeigen den [Host im hellen Design](docs/V3-WinUI-light.png) und den [Gast im dunklen Design](docs/V3-Guest-dark.png).
 
-### Host (HyperTool.exe)
+## Installation und Umstieg von V2
 
-- VM-Aktionen: Start, Stop, Hard Off, Restart, Konsole.
-- VM-Clone als First-Class-Aktion im Host-Menü (inklusive Namenskonflikt-/Fallback-Behandlung über Import-Pipeline).
-- VM löschen: per VM-Menü/Rechtsklick mit Bestätigungsdialog; entfernt die VM aus Hyper-V.
-- Netzwerk: adaptergenaues Switch-Handling (auch Multi-NIC).
-- Hyper-V Switch-Verwaltung in den Einstellungen: Switch erstellen, bearbeiten und löschen.
-- VM-Netzwerkkarten im VM-Bereich: Adapter erstellen, bearbeiten, löschen und pro Adapter gezielt mit Switch verbinden.
-- Host-Network-Details: klare Status-Chips für `Gateway` (grün) und `Default Switch` (orange), dark/light lesbar.
-- Snapshots: Baumdarstellung mit Restore/Delete/Create.
-- USB-Share: Refresh, Share, Unshare und Detach über usbipd, inklusive robusterem Host/Guest-Statusabgleich.
-- Tray Control Center: usbipd-Dienststatus (grün/rot), kompakter USB-Bereich und Installationsbutton bei fehlendem usbipd-win.
-- Tray + Control Center mit Schnellaktionen.
-- In-App Updatecheck und Installer-Update.
-  
-<img width="1381" height="939" alt="hypertool-host" src="https://github.com/user-attachments/assets/5417ec17-1716-41f0-8679-61214dd6fcf7" />
+1. **Einstellungen sichern.** V2 und V3 verwenden dieselben Installationskennungen und Konfigurationspfade. Beende beide Anwendungen über das Tray. V3 ersetzt die jeweilige V2-Installation.
+2. **Host zuerst installieren.** Verwende Windows 10 oder 11 x64 mit aktiviertem Hyper-V. Für USB-Freigaben benötigt der Host [usbipd-win](https://github.com/dorssel/usbipd-win).
+3. **Gast aktualisieren.** Installiere in jeder 64-Bit-VM den WinUI-Gast. Für USB brauchst du [usbip-win2](https://github.com/vadimgrn/usbip-win2). Für gemeinsame Ordner im WinUI-Gast brauchst du [WinFsp](https://github.com/winfsp/winfsp). Die WinUI-Installer bieten die zugehörigen Komponenten als optionale Downloads an.
+4. **Verbindung prüfen.** Öffne im WinUI-Gast mit **Strg+K** den Eintrag **Hyper-V Socket testen**. Prüfe danach USB und Ordner mit einem Testgerät und einem Testordner.
 
-### Guest (HyperTool.Guest.exe)
+> **Einsatzbereich**
+> Verwende die Freigaben nur mit vertrauenswürdigen VMs. Der Ordnerkatalog ist gemeinsam, eine individuelle Zugriffsliste pro VM fehlt. Die automatisierten Tests decken den Portwechsel und den Nachrichtenversand über lokale Sockets ab. Der Praxistest unter Hyper-V mit physischen USB-Geräten steht noch aus.
 
-- USB-Geräte vom Host laden, Connect/Disconnect.
-- USB-Host-Sektion als Hyper-V-only Betrieb mit Status-Chip und Hostname-Aktualisierung.
-- Netzwerk-Menü für Host-gesteuerte VM-Adapter-/Switch-Umschaltung mit direktem Status-Refresh.
-- Shared Folder, Host-Identity und Resource-Monitor laufen weiterhin ausschließlich über Hyper-V Socket.
-- Tray Control Center: usbip-win2-Status (grün/rot), USB-Bereich plus Netzwerk-Switch-Bereich und Installationsbutton bei fehlendem Client.
-- Shared Folder: Host-Katalog laden, Laufwerkszuordnungen anwenden und Mount-Status überwachen (WinFsp-basiert).
-- Start mit Windows, Start minimiert, Minimize-to-Tray.
-- Guest Control Center im Tray mit USB- und Netzwerk-Schnellaktionen.
-- Wenn Tasktray-Menü deaktiviert ist: nur Ein-/Ausblenden und Beenden.
-- Theme-Unterstützung (Dark/Light) und Single-Instance-Verhalten.
-- Theme-Neustart erhält die aktuell gewählte Menüseite in der Guest-App.
-  
-<img width="1041" height="825" alt="hypertool-guest" src="https://github.com/user-attachments/assets/3ef274c2-591c-4364-bdcb-a8f3ba1db74d" />
+## Die wichtigsten Abläufe
 
-## Externe Runtime-Repositories (wichtig)
+- **Virtuelle Maschinen** lassen sich starten, anhalten, neu starten, klonen, importieren und exportieren. Im Host findest du Konsole, Prüfpunkte, Netzwerkadapter und virtuelle Switches. Vor dem harten Ausschalten fragt HyperTool nach.
+- **USB-Geräte** gibst du am Host frei. Im Gast wählst du das Gerät und klickst auf **Verbinden**. Für eine dauerhafte Zuordnung aktivierst du **Auto-Connect**. Hauptfenster und Tray verwenden dieselben Profile.
+- **Gemeinsame Ordner** legst du am Host an. Beginne mit Lesezugriff. Lade im WinUI-Gast den Katalog und wähle den Laufwerksbuchstaben. WinFsp stellt die Ordner im Explorer bereit.
+- **Tray und Schnellsuche** bieten Zugriff auf häufige Aufgaben. Mit **Strg+K** suchst du in den WinUI-Apps nach Geräten, Maschinen und Funktionen. Beide Apps unterstützen helle und dunkle Darstellung.
+- **Netzwerk und Ressourcen** zeigen den Zustand der VM. Der Gast kann über den Host einen virtuellen Switch wechseln, sofern die Funktion aktiviert ist.
 
-HyperTool vendort diese Projekte nicht als Produktabhängigkeit in die App, sondern nutzt installierte Laufzeiten:
+### Auto-Connect nach einem Portwechsel
 
-- Host USB Runtime: dorssel/usbipd-win
-  - Repository: https://github.com/dorssel/usbipd-win
-- Guest USB Runtime: vadimgrn/usbip-win2
-  - Repository: https://github.com/vadimgrn/usbip-win2
-- Guest Shared-Folder Runtime: winfsp/winfsp
-  - Repository: https://github.com/winfsp/winfsp
+Version 3.0.1 erkennt bereits freigegebene Geräte und ordnet Hardwareprofile auch nach dem Umstecken zu. Besteht ein altes Profil ausschließlich aus einer Bus-ID, aktiviere Auto-Connect einmal neu am gewünschten Gerät. Mehrdeutige Zuordnungen erfordern eine manuelle Auswahl. Bei baugleichen Geräten kann die Modellkennung allein die einzelnen Exemplare nicht unterscheiden.
 
-Hinweise:
+[USB-Diagnose und Testabläufe](docs/USB-3.0.1.md)
 
-- Alle Runtimes werden über deren eigene Releases/Lizenzen bezogen.
-- Die HyperTool-Installer bieten optionale Online-Installation dieser Abhängigkeiten.
-- Wenn eine Runtime fehlt, werden USB-Funktionen in der UI deaktiviert und mit Hinweis dargestellt.
-- Für Shared-Folder-Mounts im Guest wird zusätzlich WinFsp benötigt; fehlt WinFsp, bleibt der Shared-Folder-Runtime-Status auf „Nicht installiert“.
-- Für `HyperTool.Guestx86` gelten die Runtime-Voraussetzungen ebenfalls (`usbip-win2`, optional `winfsp` je nach Mapping-Modus).
+## Entwicklung
 
-## Lizenz & Drittanbieter-Hinweise
+Für den Build brauchst du Windows und ein .NET-SDK mit Windows-Desktop-Unterstützung für .NET 8.
 
-- HyperTool selbst steht unter der MIT-Lizenz (siehe `LICENSE`).
-- Externe Runtimes (`usbipd-win`, `usbip-win2`, `winfsp`) sind eigenständige Projekte mit eigenen Lizenzen.
-- In Host-/Guest-Info und in der Hilfe sind die jeweiligen Quellen verlinkt; verbindlich sind immer die Lizenztexte der Original-Repositories.
+```powershell
+dotnet build HyperTool.sln -c Release -m:1
+dotnet test src/HyperTool.Guest.Tests -c Release --no-build
+```
 
-## Support
-
-Wenn dir HyperTool hilft und du das Projekt unterstützen möchtest:
-
-- Buy Me a Coffee: https://buymeacoffee.com/kaktools
-
-## Voraussetzungen
-
-- Windows 10/11 x64
-- Für Host: Hyper-V aktiviert
-- Für Entwicklung: .NET SDK 8.x
-- Für Installer-Build: Inno Setup 6 (ISCC)
-
-
+`HyperTool.Core` enthält die gemeinsamen Dienste. `HyperTool.WinUI` und `HyperTool.Guest` sind die x64-Anwendungen. Die Tests liegen in `HyperTool.Guest.Tests`. Die öffentliche Solution enthält diese vier Projekte.
 
 ## Konfiguration
 
-Host-Konfigurationsdatei:
+| Anwendung | Konfigurationsdatei |
+|---|---|
+| Host | `%LOCALAPPDATA%\HyperTool\HyperTool.config.json`, optional über `HYPERTOOL_CONFIG_PATH` |
+| WinUI-Gast | `%LOCALAPPDATA%\HyperTool\HyperTool.Guest.json` |
 
-- HyperTool.config.json
+Im WinUI-Gast schalten `usb.enabled`, `sharedFolders.enabled`, `monitoring.enabled` und `network.enabled` die jeweiligen Funktionen ein oder aus. Bei `usb.backgroundCommunicationEnabled = false` bleiben die ereignisgesteuerte Synchronisierung und die gezielten Nachprüfungen für Auto-Connect aktiv.
 
-Guest-Konfigurationsdatei:
+<details>
+<summary>Erweiterte Einstellungen am Host</summary>
 
-- %ProgramData%/HyperTool/HyperTool.Guest.json
+| Option | Wertebereich |
+|---|---|
+| `ui.numLockWatcherIntervalSeconds` | 5 bis 600 Sekunden |
+| `usb.autoDetachOnClientDisconnect` | `true` oder `false` |
+| `usb.autoDetachRetryAttempts` | 1 bis 10 |
+| `usb.autoDetachGracePeriodSeconds` | 5 bis 300 Sekunden |
+| `usb.autoDetachRetryDelayMs` | 100 bis 5000 Millisekunden |
 
-Relevante UI-Schalter:
+</details>
 
-- ui.enableTrayMenu (Host Tray-Menü erweitern/reduzieren)
-- ui.MinimizeToTray bzw. Tasktray-Menü aktiv (Guest Control Center Verhalten)
-- ui.startMinimized
-- ui.theme
-- ui.restoreNumLockAfterVmStart
+### Shared-Folder Transport (WinUI-Gast)
 
-Guest-Feature-Schalter (direkt in der Guest-Konfiguration):
-
-- usb.enabled: USB-Funktion im Guest an/aus (inkl. Auto-Refresh, Push-Subscriber, USB-ACK/Heartbeat)
-- usb.backgroundCommunicationEnabled: aggressive USB-Hintergrundkommunikation (Auto-Refresh/ACK/Heartbeat) an/aus; bei false bleibt eine leichte event-basierte Host-Änderungssynchronisierung aktiv
-- sharedFolders.enabled: Shared-Folder-Funktion im Guest an/aus (inkl. Auto-Mount/Reconnect)
-- monitoring.enabled: Guest Resource-Monitor-Agent an/aus
-- network.enabled: Guest Netzwerk/Switch-Steuerung Richtung Host an/aus
-
-Versteckte/erweiterte Option (nur per `HyperTool.config.json`):
-
-- ui.numLockWatcherIntervalSeconds (Default: `30`, Bereich: `5..600`)
-- usb.autoDetachOnClientDisconnect (Default: `true`)
-- usb.autoDetachRetryAttempts (Default: `3`, Bereich: `1..10`)
-- usb.autoDetachGracePeriodSeconds (Default: `5`, Bereich: `5..300`)
-- usb.autoDetachRetryDelayMs (Default: `450`, Bereich: `100..5000`)
-
-### Shared-Folder Transport (Guest)
-
-Der Guest nutzt ausschließlich den Transport `hypertool-file` (Hyper-V Socket File Service).
+Der WinUI-Gast nutzt ausschließlich den Transport `hypertool-file` (Hyper-V Socket File Service).
 
 Für `hypertool-file` wird zusätzlich eine installierte WinFsp Runtime im Guest benötigt.
 
-Konfigurationsblock in `%ProgramData%/HyperTool/HyperTool.Guest.json`:
+Konfigurationsblock in `%LOCALAPPDATA%/HyperTool/HyperTool.Guest.json`:
 
 ```json
-"fileService": {
-  "enabled": true,
-  "mappingMode": "hypertool-file",
-  "preferHyperVSocket": true
+{
+  "fileService": {
+    "enabled": true,
+    "mappingMode": "hypertool-file",
+    "preferHyperVSocket": true
+  }
 }
 ```
 
 Optionale Isolations-Konfiguration (Troubleshooting), um Hintergrundkommunikation gezielt abzuschalten:
 
 ```json
-"usb": {
-  "enabled": true,
-  "backgroundCommunicationEnabled": false
-},
-"sharedFolders": {
-  "enabled": false
-},
-"monitoring": {
-  "enabled": false
-},
-"network": {
-  "enabled": false
+{
+  "usb": {
+    "enabled": true,
+    "backgroundCommunicationEnabled": false
+  },
+  "sharedFolders": {
+    "enabled": false
+  },
+  "monitoring": {
+    "enabled": false
+  },
+  "network": {
+    "enabled": false
+  }
 }
 ```
 
@@ -177,12 +122,12 @@ Hinweis zur Zuständigkeit:
 
 - Updates basieren auf GitHub Releases (`KaKTools/HyperTool`).
 - Asset-Auswahl für Host/Guest ist auf gemeinsame Releases abgestimmt.
-- Installer werden nach %TEMP%/HyperTool/updates heruntergeladen und gestartet.
+- Für die automatische Installation müssen Rolle, Dateiname und Release-Version zusammenpassen. Die App prüft den Download in einem eigenen temporären Verzeichnis gegen den SHA-256-Wert des Release-Assets. Ohne gültigen Wert bleibt die Release-Seite verfügbar.
 
 ## Logging
 
 - Host: %LOCALAPPDATA%/HyperTool/logs (Fallback je nach Startkontext)
-- Guest: %ProgramData%/HyperTool/logs
+- Guest: %LOCALAPPDATA%/HyperTool/logs
 - Transfer-Reports (Host): %LOCALAPPDATA%/HyperTool/transfer-reports (JSON-Audit für Export/Import/Clone)
 - Guest: Erfolgreicher Transporttest erzeugt `usb.transport.hyperv.test.stable` und nach erfolgreichem Ack `usb.transport.hyperv.test.stable.host_ack`.
 - Host: Erfolgreiche Guest-Diagnose mit Socket+Registry `OK` wird als `Hyper-V socket stability confirmed by guest diagnostics` protokolliert.
@@ -193,4 +138,8 @@ Hinweis zur Zuständigkeit:
 - Hyper-V-Operationen können erhöhte Rechte/UAC erfordern.
 - USB-Detach (manuell und Auto-Detach) funktioniert ohne zusätzliche UAC-Elevation durch HyperTool.
 
+## Lizenz und Support
 
+HyperTool steht unter der [MIT-Lizenz](LICENSE). Für usbipd-win, usbip-win2 und WinFsp gelten die jeweiligen Lizenzen der oben verlinkten Projekte.
+
+[Fehler melden](https://github.com/kaktools/HyperTool/issues) · [Projekt unterstützen](https://buymeacoffee.com/kaktools)
