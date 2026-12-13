@@ -6881,16 +6881,26 @@ public sealed class MainWindow : Window
             {
                 target = _viewModel.UsbDevices.FirstOrDefault(device => ReferenceEquals(device, selected));
 
-                if (target is null && !string.IsNullOrWhiteSpace(selected.HardwareId))
+                if (target is null)
                 {
-                    target = _viewModel.UsbDevices.FirstOrDefault(device =>
-                        string.Equals(device.HardwareId?.Trim(), selected.HardwareId?.Trim(), StringComparison.OrdinalIgnoreCase));
+                    var selectedRuntimeKey = BuildUsbRuntimeSelectionKey(selected);
+                    if (!string.IsNullOrWhiteSpace(selectedRuntimeKey))
+                    {
+                        target = _viewModel.UsbDevices.FirstOrDefault(device =>
+                            string.Equals(BuildUsbRuntimeSelectionKey(device), selectedRuntimeKey, StringComparison.OrdinalIgnoreCase));
+                    }
                 }
 
                 if (target is null && !string.IsNullOrWhiteSpace(selected.BusId))
                 {
                     target = _viewModel.UsbDevices.FirstOrDefault(device =>
-                        string.Equals(device.BusId, selected.BusId, StringComparison.OrdinalIgnoreCase));
+                        string.Equals(device.BusId?.Trim(), selected.BusId?.Trim(), StringComparison.OrdinalIgnoreCase));
+                }
+
+                if (target is null && !string.IsNullOrWhiteSpace(selected.PersistedGuid))
+                {
+                    target = _viewModel.UsbDevices.FirstOrDefault(device =>
+                        string.Equals(device.PersistedGuid?.Trim(), selected.PersistedGuid?.Trim(), StringComparison.OrdinalIgnoreCase));
                 }
             }
 
@@ -6911,6 +6921,42 @@ public sealed class MainWindow : Window
         {
             Log.Warning(ex, "USB selection sync skipped due to invalid list view state.");
         }
+    }
+
+    private static string BuildUsbRuntimeSelectionKey(UsbIpDeviceInfo device)
+    {
+        var busId = (device.BusId ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(busId))
+        {
+            return "busid:" + busId;
+        }
+
+        var persistedGuid = (device.PersistedGuid ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(persistedGuid))
+        {
+            return "guid:" + persistedGuid;
+        }
+
+        var instanceId = (device.InstanceId ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(instanceId))
+        {
+            return "instance:" + instanceId;
+        }
+
+        var hardwareIdentityKey = (device.HardwareIdentityKey ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(hardwareIdentityKey))
+        {
+            return "hardware:" + hardwareIdentityKey;
+        }
+
+        var hardwareId = (device.HardwareId ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(hardwareId))
+        {
+            return "hardware:" + hardwareId;
+        }
+
+        var description = (device.Description ?? string.Empty).Trim();
+        return string.IsNullOrWhiteSpace(description) ? string.Empty : "description:" + description;
     }
 
     private void UpdateHostFeatureAvailabilityUi()

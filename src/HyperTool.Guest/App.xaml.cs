@@ -4911,7 +4911,7 @@ public sealed partial class App : Application
             return 1;
         }
 
-        var shouldRequestHostShare = useHyperVSocket && (beforeDevice is null || !beforeDevice.IsShared);
+        var shouldRequestHostShare = _config?.Usb?.HostFeatureEnabled != false;
         var hostShareRequestedInThisConnect = false;
         if (shouldRequestHostShare)
         {
@@ -4924,7 +4924,8 @@ public sealed partial class App : Application
             }
             catch
             {
-                // Keep conservative behavior and fall back to host share request path.
+                // Fallback to the last known local state when host transport probing is transiently unavailable.
+                shouldRequestHostShare = beforeDevice is null || !beforeDevice.IsShared;
             }
         }
 

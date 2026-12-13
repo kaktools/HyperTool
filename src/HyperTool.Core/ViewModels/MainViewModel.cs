@@ -2966,11 +2966,45 @@ public partial class MainViewModel : ViewModelBase
                 return;
             }
 
+            var previousDisplayOrderByKey = new Dictionary<string, Queue<int>>(StringComparer.OrdinalIgnoreCase);
+            for (var index = 0; index < previousUsbSnapshot.Count; index++)
+            {
+                var previousKey = BuildUsbRuntimeSelectionKey(previousUsbSnapshot[index]);
+                if (string.IsNullOrWhiteSpace(previousKey))
+                {
+                    continue;
+                }
+
+                if (!previousDisplayOrderByKey.TryGetValue(previousKey, out var positions))
+                {
+                    positions = new Queue<int>();
+                    previousDisplayOrderByKey[previousKey] = positions;
+                }
+
+                positions.Enqueue(index);
+            }
+
+            var nextNewDisplayOrder = previousUsbSnapshot.Count;
             var preparedDevices = devices
                 .Where(IsUsbDeviceVisibleInHostList)
-                .OrderBy(GetUsbStatusSortRank)
-                .ThenBy(device => device.BusId, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(device => device.Description, StringComparer.OrdinalIgnoreCase)
+                .Select(device =>
+                {
+                    var key = BuildUsbRuntimeSelectionKey(device);
+                    if (!string.IsNullOrWhiteSpace(key)
+                        && previousDisplayOrderByKey.TryGetValue(key, out var positions)
+                        && positions.Count > 0)
+                    {
+                        return new { device, displayOrder = positions.Dequeue() };
+                    }
+
+                    var order = nextNewDisplayOrder;
+                    nextNewDisplayOrder++;
+                    return new { device, displayOrder = order };
+                })
+                .OrderBy(entry => entry.displayOrder)
+                .ThenBy(entry => entry.device.BusId, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(entry => entry.device.Description, StringComparer.OrdinalIgnoreCase)
+                .Select(entry => entry.device)
                 .ToList();
 
             var previousBySelectionKey = previousUsbSnapshot
