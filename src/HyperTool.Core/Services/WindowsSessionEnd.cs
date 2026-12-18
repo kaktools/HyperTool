@@ -11,7 +11,16 @@ public static class WindowsSessionEnd
     private const nuint SubclassId = 0x485453;
     private static readonly SubclassProc Callback = WindowProc;
     private static readonly ConcurrentDictionary<nint, Registration> Windows = new();
+    private static readonly CancellationTokenSource SessionLifetime = new();
+    public static CancellationToken EndingToken => SessionLifetime.Token;
     private static int _ending;
+
+    // Also called from SystemEvents.SessionEnded if the window hook could not be installed.
+    public static void ConfirmEnd()
+    {
+        if (Interlocked.Exchange(ref _ending, 1) == 0) _ = SessionLifetime.CancelAsync();
+    }
+
     private static int _pending;
 
     public static bool IsEnding => Volatile.Read(ref _ending) != 0;
@@ -67,8 +76,11 @@ public static class WindowsSessionEnd
 
                 try
                 {
-                    if (message == EndSession && wParam != 0 && Interlocked.Exchange(ref _ending, 1) == 0)
+                    if (message == EndSession && wParam != 0 && !IsEnding)
+                    {
+                        ConfirmEnd();
                         registration.OnConfirmed();
+                    }
                 }
                 finally
                 {

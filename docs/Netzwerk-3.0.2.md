@@ -1,4 +1,10 @@
-# Netzwerk und VMConnect in HyperTool 3.0.2
+# Netzwerk und VMConnect in HyperTool 3.0.4
+
+## Welchen Namen verwendet VMConnect?
+
+Für die lokale Konsole empfiehlt HyperTool den Computernamen mit dem DNS-Suffix des Hosts, sofern eines vorhanden ist. Bei einem Update werden gespeicherte Loopback-Ziele wie `localhost` automatisch ersetzt. Unter **Einstellungen → VMConnect Host → Auf empfohlenen Namen setzen** kannst du die Empfehlung auch manuell übernehmen. Speichere die Einstellungen und öffne die Konsole erneut. Bereits offene Sitzungen behalten ihr ursprüngliches Ziel.
+
+Bei einer Zertifikatswarnung prüfe den angezeigten Zielnamen und die Identität des Hosts. Die Einstellung ändert weder die Zertifikatsprüfung noch den Modus einer Sitzung.
 
 ## Welche Sitzung läuft?
 
@@ -11,7 +17,7 @@ Die Schaltfläche für die erweiterte Sitzung in der [VMConnect-Symbolleiste](ht
 
 ## Vergleichstest
 
-1. Verwende eine Test-VM mit angemeldetem Benutzer. Speichere offene Arbeit. Öffne die Konsole lokal mit dem Ziel `localhost`. Notiere Uhrzeit, Sitzungsmodus und aktive Netzwerkkarte.
+1. Verwende eine Test-VM mit angemeldetem Benutzer. Speichere offene Arbeit. Öffne die Konsole lokal mit dem empfohlenen Computernamen. Notiere Uhrzeit, Sitzungsmodus und aktive Netzwerkkarte.
 2. Wechsle in der einfachen Sitzung zunächst nur den Host-Uplink, etwa von LAN auf WLAN. Beobachte, ob die Konsole offen bleibt und ob Windows erneut zur Anmeldung auffordert.
 3. Teste getrennt davon den Wechsel genau einer virtuellen Karte zwischen zwei vorhandenen Switches. Kontrolliere die zweite Netzwerkkarte sowie Hauptfenster und Tray auf beiden Seiten. Eine IP-Verbindung des Gasts kann sich bei einer neuen Adresse unterbrechen.
 4. Falls erweiterte Sitzungen bereits erlaubt sind, vergleiche den Ablauf mit einer erweiterten Sitzung. Berücksichtige auch die Richtlinien für Bildschirmsperre und erneute Anmeldung. Die VM muss dafür nicht neu gestartet werden.

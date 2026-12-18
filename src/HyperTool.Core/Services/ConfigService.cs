@@ -253,6 +253,7 @@ public sealed class ConfigService : IConfigService
         if (!string.Equals(config.VmConnectComputerName, consoleHost, StringComparison.Ordinal))
         {
             config.VmConnectComputerName = consoleHost;
+            notices.Add($"VMConnect verwendet jetzt den Hostnamen '{consoleHost}'.");
             wasUpdated = true;
         }
 

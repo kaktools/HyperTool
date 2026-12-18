@@ -2,6 +2,11 @@ namespace HyperTool.Services;
 
 internal static class UsbStreamRelay
 {
+    // Close the socket synchronously on tunnel shutdown, even if a pending copy or
+    // connect has not resumed. Only sockets owned by this relay are registered.
+    internal static CancellationTokenRegistration CloseOnStop(System.Net.Sockets.Socket socket, CancellationToken token) =>
+        token.Register(static state => ((System.Net.Sockets.Socket)state!).Dispose(), socket);
+
     internal static async Task RunAsync(Stream client, Stream server, CancellationToken token)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);

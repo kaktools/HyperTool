@@ -2,20 +2,20 @@
 
 Mit HyperTool verwaltest du virtuelle Maschinen auf dem Windows-Host und nutzt USB-Geräte und freigegebene Ordner im Gast. Host und WinUI-Gast tauschen Status und Steuerbefehle über Hyper-V-Sockets aus. Häufige Aktionen erreichst du direkt über das Tray.
 
-**[HyperTool 3.0.3 herunterladen](https://github.com/kaktools/HyperTool/releases/tag/v3.0.3)** · [Änderungen](RELEASE_NOTES.md) · [Architektur und Tests](docs/V3-Analyse.md)
+**[HyperTool 3.0.4 herunterladen](https://github.com/kaktools/HyperTool/releases/tag/v3.0.4)** · [Änderungen](RELEASE_NOTES.md) · [Architektur und Tests](docs/V3-Analyse.md)
 
 | Installation | Download für Windows |
 |---|---|
-| Auf dem Hyper-V-Host | [HyperTool Host · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.3/HyperTool-Setup-3.0.3.exe) |
-| In einer 64-Bit-VM | [HyperTool Guest · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.3/HyperTool-Guest-Setup-3.0.3.exe) |
+| Auf dem Hyper-V-Host | [HyperTool Host · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.4/HyperTool-Setup-3.0.4.exe) |
+| In einer 64-Bit-VM | [HyperTool Guest · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.4/HyperTool-Guest-Setup-3.0.4.exe) |
 
-Die Installer sind unsigniert. Mit `Get-FileHash -Algorithm SHA256 <Dateipfad>` kannst du den Download mit den [SHA-256-Prüfsummen](https://github.com/kaktools/HyperTool/releases/download/v3.0.3/SHA256SUMS.txt) vergleichen.
+Die Installer sind unsigniert. Mit `Get-FileHash -Algorithm SHA256 <Dateipfad>` kannst du den Download mit den [SHA-256-Prüfsummen](https://github.com/kaktools/HyperTool/releases/download/v3.0.4/SHA256SUMS.txt) vergleichen.
 
-## Neu in 3.0.3
+## Neu in 3.0.4
 
-- **USB beim Herunterfahren** · Der Gast trennt die importierten USB/IP-Geräte und prüft die Portliste erneut. Der Host schließt seine Verbindungen und behält dauerhafte Freigaben bei. [Ablauf und Zeitlimits](docs/Shutdown-3.0.3.md)
-- **Netzwerk und VMConnect** · Wähle die Netzwerkkarte für den Switchwechsel oder das Windows-Netzprofil gezielt aus. Den Sitzungsmodus einer einzelnen VM wechselst du in der VMConnect-Symbolleiste. [Anleitung für Netzwerk und Konsole](docs/Netzwerk-3.0.2.md)
-- **Bedienung** · Die kompakte Schnellsuche zeigt Treffer erst beim Tippen. Host und Guest haben neue Kopfzeilen und kürzere Start- und Endanzeigen.
+- **VMConnect** · Beim Update ersetzt HyperTool `localhost` durch den Computernamen mit vorhandenem DNS-Suffix. Eigene Servernamen bleiben erhalten. Unter **Einstellungen → VMConnect Host** kannst du den empfohlenen Namen übernehmen. [Konsole und Sitzungsmodus](docs/Netzwerk-3.0.2.md)
+- **VM-Start** · Bei aktivierter Automatik öffnet HyperTool die Konsole nach der Startbestätigung direkt. Eine langsame Statusabfrage blockiert den Konsolenbefehl anschließend nicht mehr.
+- **USB beim Herunterfahren** · Bei bestätigtem Sitzungsende schließen Host und Gast ihre USB-Tunnel. Der Gast startet für die Trennung keine weiteren `usbip.exe`-Prozesse. [Ablauf und Testanleitung](docs/Shutdown-3.0.4.md)
 
 | Host · VM-Verwaltung | Gast · USB-Geräte |
 |---|---|
@@ -31,7 +31,7 @@ Beispieldaten aus V3. Weitere Ansichten zeigen den [Host im hellen Design](docs/
 4. **Verbindung prüfen.** Drücke im Gast **Strg+K**, gib **Socket** ein und wähle **Hyper-V Socket testen**. Prüfe danach USB und Ordner mit einem Testgerät und einem Testordner.
 
 > **Einsatzbereich**
-> Verwende die Freigaben nur mit vertrauenswürdigen VMs. Der Ordnerkatalog ist gemeinsam, eine individuelle Zugriffsliste pro VM fehlt. Die Tests für das Herunterfahren verwenden simulierte USB/IP-Ports. Der Praxistest mit physischen USB-Geräten in einer Hyper-V-VM steht noch aus.
+> Verwende die Freigaben nur mit vertrauenswürdigen VMs. Der Ordnerkatalog ist gemeinsam, eine individuelle Zugriffsliste pro VM fehlt. Die Tests verwenden lokale TCP-Verbindungen und ein isoliertes Testfenster. Der Praxistest mit physischen USB-Geräten in einer Hyper-V-VM steht noch aus.
 
 ## Die wichtigsten Abläufe
 

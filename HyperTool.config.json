@@ -4,7 +4,7 @@
   "vms": [],
   "defaultSwitchName": "Default Switch",
   "defaultVmImportDestinationPath": "",
-  "vmConnectComputerName": "localhost",
+  "vmConnectComputerName": "",
   "hns": {
     "enabled": false,
     "autoRestartAfterDefaultSwitch": false,

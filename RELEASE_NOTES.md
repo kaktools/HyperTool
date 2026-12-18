@@ -1,6 +1,30 @@
 # HyperTool Release Notes
 
-## v3.0.3 · 18. Dezember 2026
+## v3.0.4 · 18. Dezember 2026
+
+**HyperTool Host und Guest für Windows x64** ersetzen die zurückgezogene Version 3.0.3. Das Update ist auch direkt von 3.0.1 möglich.
+
+### VM-Start und Konsole
+
+- VMConnect verwendet wieder den Computernamen mit DNS-Suffix, falls vorhanden. Beim Laden der Einstellungen werden `localhost`, Loopback-Adressen und leere Werte korrigiert. Individuell eingetragene Servernamen bleiben erhalten. Die Zertifikatsprüfung bleibt aktiv.
+- Unter **Einstellungen → VMConnect Host** zeigt der Hinweis am Button den empfohlenen Namen. Stimmt der Eintrag bereits überein, ist der Button deaktiviert.
+- Nach der Startbestätigung öffnet sich die Konsole bei aktivierter Automatik direkt. Die wiederholten Abfragen aller VMs und die zusätzliche Wartezeit entfallen. Bleibt die Bestätigung 20 Sekunden aus, erscheint eine Warnung. HyperTool ruft bei aktivierter Automatik die Konsole auf und sendet keinen zweiten Startbefehl.
+- [VMConnect und Sitzungsmodus](docs/Netzwerk-3.0.2.md) erläutert den Unterschied zwischen Hostname und Sitzungseinstellungen.
+
+### USB und Windows-Shutdown
+
+- Bei bestätigtem Sitzungsende schließt der Gast seine USB-Tunnel direkt. Dadurch entfällt die Folge von `usbip port` und `usbip detach` während des Windows-Shutdowns. Beim normalen Beenden bleibt die Option „Beim Beenden der App trennen“ wirksam.
+- Der Host beendet seine USB-Verbindungen und bricht laufende Hintergrundabfragen ab. Dauerhafte usbipd-Freigaben bleiben beim Windows-Shutdown erhalten. [Ablauf und Testanleitung](docs/Shutdown-3.0.4.md)
+
+### Update und Tests
+
+Einstellungen sichern, beide Apps über das Tray beenden und zuerst den Host, danach die Gäste aktualisieren. Die beiden x64-Installer sind unsigniert. Die SHA-256-Prüfsummen stehen in `SHA256SUMS.txt`.
+
+107 automatisierte Tests bestanden. Zusätzlich wurden die Windows-Sitzungsmeldungen an einem isolierten Testfenster geprüft. Ein realer VM-Start mit Zertifikatsprüfung und ein Windows-Shutdown mit physischen USB-Geräten stehen noch aus.
+
+## v3.0.3 · 18. Dezember 2026 · zurückgezogen
+
+Diese Version wurde wegen Problemen mit VMConnect und USB beim Herunterfahren zurückgezogen. Bitte 3.0.4 verwenden. Die folgenden Angaben dokumentieren den damaligen Stand.
 
 **HyperTool Host und Guest für Windows x64** enthalten alle Änderungen seit v3.0.1. Die Verbesserungen aus dem Zwischenstand 3.0.2 sind in diesem Release enthalten.
 

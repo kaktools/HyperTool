@@ -26,7 +26,7 @@ namespace HyperTool.Guest;
 
 public sealed partial class App : Application
 {
-    private const string CurrentGuestWhatsNewNoticeVersion = "v3.0.3";
+    private const string CurrentGuestWhatsNewNoticeVersion = "v3.0.4";
     private const int GuestUsbAutoRefreshFastSeconds = 20;
     private const int GuestUsbAutoRefreshSlowSeconds = 30;
     private const int GuestUsbAutoRefreshNoAutoConnectSeconds = 10;
@@ -1761,9 +1761,9 @@ public sealed partial class App : Application
                 $"Neue Version erkannt: {currentVersion}",
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
-                "Neu in HyperTool 3.0.3",
-                "• Bei Windows-Abmeldung und Herunterfahren trennt HyperTool die USB/IP-Ports vor dem Beenden.",
-                "• Die Einstellung zum Trennen beim Beenden gilt nur für das normale Schließen der App."
+                "Neu in HyperTool 3.0.4",
+                "• Bei Abmeldung und Shutdown schließt HyperTool die eigenen USB-Verbindungen direkt.",
+                "• Dabei startet HyperTool keine weiteren usbip.exe-Prozesse. Beim normalen Beenden gilt deine Trennoption."
             });
 
             var dialog = new ContentDialog
@@ -2203,7 +2203,7 @@ public sealed partial class App : Application
 
             StopBackgroundOperationsForExit();
 
-            var detach = ReleaseGuestUsbAsync(windowsEnding: false);
+            var detach = ReleaseGuestUsbAsync();
             if (showExitScreen && _mainWindow is not null)
             {
                 try { await _mainWindow.PlayExitAnimationAsync(); }
@@ -2258,27 +2258,21 @@ public sealed partial class App : Application
 
     private void OnWindowsSessionEnd()
     {
+        WindowsSessionEnd.ConfirmEnd();
         if (Interlocked.Exchange(ref _sessionEndStarted, 1) != 0) return;
         _isExitRequested = true;
         try
         {
-            _usbService.SetShutdownCleanupMode(true);
-            _cancelAttaches ??= _usbConnectLifetime.CancelAsync();
-            var release = ReleaseGuestUsbAsync(windowsEnding: true);
-            try { StopBackgroundOperationsForExit(); }
-            catch (Exception ex) { GuestLogger.Warn("shutdown.stop_background", ex.Message); }
-            // The window cannot return from WM_ENDSESSION until local cleanup has finished.
-            // Never require a continuation on the waiting UI thread.
-            if (!release.Wait(TimeSpan.FromMilliseconds(4400)))
-            {
-                _ = _releaseDeadline.CancelAsync();
-                GuestLogger.Warn("usb.shutdown.timeout", "USB-Trennung vor Windows-Sitzungsende nicht bestätigt.");
-            }
+            // Do not start usbip.exe during WM_ENDSESSION. Stop an overlapping manual
+            // detach and close the local connections while the window still exists.
+            _ = _releaseDeadline.CancelAsync();
+            StopBackgroundOperationsForExit();
         }
-        catch (Exception ex) { GuestLogger.Warn("usb.shutdown.failed", ex.GetBaseException().Message); }
+        catch (Exception ex) { GuestLogger.Warn("shutdown.stop_background", ex.Message); }
         finally
         {
             CloseUsbTransport();
+            GuestLogger.Info("usb.shutdown.transport_closed", "Lokaler USB-Tunnel geschlossen.");
         }
     }
 
@@ -2292,15 +2286,14 @@ public sealed partial class App : Application
         _hyperVEventChannel.Dispose();
     }
 
-    private Task ReleaseGuestUsbAsync(bool windowsEnding)
+    private Task ReleaseGuestUsbAsync()
     {
         lock (_releaseSync)
         {
-            if (!GuestUsbRelease.ShouldRelease(windowsEnding, _config?.Usb?.DisconnectOnExit != false))
+            if (!GuestUsbRelease.ShouldRunDetachCommands(WindowsSessionEnd.IsPending, _config?.Usb?.DisconnectOnExit != false))
                 return Task.CompletedTask;
-            if (windowsEnding) _releaseDeadline.CancelAfter(TimeSpan.FromSeconds(4));
             if (_releaseTask is not null) return _releaseTask;
-            if (!windowsEnding) _releaseDeadline.CancelAfter(TimeSpan.FromSeconds(10));
+            _releaseDeadline.CancelAfter(TimeSpan.FromSeconds(10));
             return _releaseTask = Task.Run(() => ReleaseGuestPortsAsync(_releaseDeadline.Token));
         }
     }

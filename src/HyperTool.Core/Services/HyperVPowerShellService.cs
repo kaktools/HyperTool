@@ -1372,31 +1372,32 @@ public sealed class HyperVPowerShellService : IHyperVService
         return InvokeNonQueryAsync(script, cancellationToken);
     }
 
+    public static string RecommendedConsoleHost()
+    {
+        var machine = Environment.MachineName;
+        try
+        {
+            var suffix = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().DomainName?.Trim().Trim('.');
+            if (!string.IsNullOrEmpty(suffix)) return $"{machine}.{suffix}";
+        }
+        catch (System.Net.NetworkInformation.NetworkInformationException) { }
+        return machine;
+    }
+
     internal static string ConsoleTarget(string? computerName)
     {
         var name = computerName?.Trim() ?? "";
         var host = name.TrimEnd('.');
-        if (host is "" or "127.0.0.1" or "::1" or "[::1]" ||
-            host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
-            host.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase))
-            return "localhost";
-        if (host.StartsWith(Environment.MachineName + ".", StringComparison.OrdinalIgnoreCase))
-        {
-            try
-            {
-                var domain = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().DomainName;
-                if (host.Equals($"{Environment.MachineName}.{domain}", StringComparison.OrdinalIgnoreCase))
-                    return "localhost";
-            }
-            catch (System.Net.NetworkInformation.NetworkInformationException) { }
-        }
-        return name;
+        return host is "" or "127.0.0.1" or "::1" or "[::1]" ||
+               host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            ? RecommendedConsoleHost()
+            : name;
     }
 
     // Only close a console launched for this exact host and VM by this HyperTool instance.
     private readonly Dictionary<(string Host, string Vm), Process> _consoles = new();
 
-    public Task OpenVmConnectAsync(string vmName, string computerName, bool openWithSessionEdit, CancellationToken cancellationToken)
+    public async Task OpenVmConnectAsync(string vmName, string computerName, bool openWithSessionEdit, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -1416,7 +1417,11 @@ public sealed class HyperVPowerShellService : IHyperVService
 
         try
         {
-            var process = Process.Start(processStartInfo);
+            var process = await Task.Run(() =>
+            {
+                WindowsSessionEnd.CheckCommandStart(cancellationToken);
+                return Process.Start(processStartInfo);
+            }, cancellationToken).ConfigureAwait(false);
             if (process is not null)
             {
                 lock (_consoles)
@@ -1432,8 +1437,6 @@ public sealed class HyperVPowerShellService : IHyperVService
             Log.Error(ex, "Failed to start vmconnect for VM {VmName}", vmName);
             throw;
         }
-
-        return Task.CompletedTask;
     }
 
     public async Task ReopenVmConnectWithSessionEditAsync(string vmName, string computerName, CancellationToken cancellationToken)
@@ -1748,6 +1751,8 @@ public sealed class HyperVPowerShellService : IHyperVService
 
     private static async Task<string> InvokePowerShellAsync(string script, CancellationToken cancellationToken, bool requireHyperVModule = true)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, WindowsSessionEnd.EndingToken);
+        cancellationToken = lifetime.Token;
         var wrappedScript = "$ErrorActionPreference = 'Stop'; " +
                             "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; " +
                             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
@@ -1866,6 +1871,8 @@ public sealed class HyperVPowerShellService : IHyperVService
 
     private static async Task<string> InvokePowerShellWithProgressAsync(string script, IProgress<int>? progress, CancellationToken cancellationToken)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, WindowsSessionEnd.EndingToken);
+        cancellationToken = lifetime.Token;
         var wrappedScript = "$ErrorActionPreference = 'Stop'; " +
                             "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; " +
                             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +

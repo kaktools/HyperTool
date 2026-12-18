@@ -9,12 +9,46 @@ public sealed class GuestUsbReleaseTests
         $"Port {number:00}: device in use at high speed\r\n   -> usbip://{server}/{bus}\r\n";
 
     [Theory]
-    [InlineData(true, false, true)]
-    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
     [InlineData(false, false, false)]
     [InlineData(false, true, true)]
-    public void WindowsAlwaysReleasesWhileNormalExitRespectsPreference(bool windows, bool preference, bool expected) =>
-        Assert.Equal(expected, GuestUsbRelease.ShouldRelease(windows, preference));
+    public void OnlyNormalExitWithPreferenceStartsUsbipCommands(bool windows, bool preference, bool expected) =>
+        Assert.Equal(expected, GuestUsbRelease.ShouldRunDetachCommands(windows, preference));
+
+    [Fact]
+    public async Task TunnelShutdownClosesBothActiveSocketPairsAndLeavesUnrelatedClientOpen()
+    {
+        using var lifetime = new CancellationTokenSource();
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var endpoint = (System.Net.IPEndPoint)listener.LocalEndpoint;
+        using var client = new System.Net.Sockets.TcpClient();
+        using var server = new System.Net.Sockets.TcpClient();
+        using var other = new System.Net.Sockets.TcpClient();
+        await client.ConnectAsync(endpoint);
+        using var local = await listener.AcceptTcpClientAsync();
+        await server.ConnectAsync(endpoint);
+        using var remote = await listener.AcceptTcpClientAsync();
+        await other.ConnectAsync(endpoint);
+        using var extra = await listener.AcceptTcpClientAsync();
+        using var closeClient = UsbStreamRelay.CloseOnStop(local.Client, lifetime.Token);
+        using var closeServer = UsbStreamRelay.CloseOnStop(remote.Client, lifetime.Token);
+        var relay = UsbStreamRelay.RunAsync(local.GetStream(), remote.GetStream(), lifetime.Token);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        await client.GetStream().WriteAsync(new byte[] { 1 }, limit.Token);
+        var buffer = new byte[1];
+        Assert.Equal(1, await server.GetStream().ReadAsync(buffer, limit.Token));
+        lifetime.Cancel();
+        Assert.Equal(0, await client.GetStream().ReadAsync(buffer, limit.Token));
+        Assert.Equal(0, await server.GetStream().ReadAsync(buffer, limit.Token));
+        try { await relay.WaitAsync(limit.Token); }
+        catch (OperationCanceledException) when (!limit.IsCancellationRequested) { }
+        catch (IOException) when (!limit.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (!limit.IsCancellationRequested) { }
+        await other.GetStream().WriteAsync(buffer, limit.Token);
+        Assert.Equal(1, await extra.GetStream().ReadAsync(buffer, limit.Token));
+    }
 
     [Fact]
     public void ScopeUsesLiveProxyOrKnownLocalImportsAndRejectsOtherServers()

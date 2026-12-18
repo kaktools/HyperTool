@@ -16,7 +16,7 @@ public sealed class HyperToolConfig
 
     public string DefaultSwitchName { get; set; } = "Default Switch";
 
-    public string VmConnectComputerName { get; set; } = "localhost";
+    public string VmConnectComputerName { get; set; } = string.Empty;
 
     public string LastKnownHostComputerName { get; set; } = Environment.MachineName;
 
@@ -36,7 +36,10 @@ public sealed class HyperToolConfig
 
     public string DefaultVmImportDestinationPath { get; set; } = string.Empty;
 
-    public static HyperToolConfig CreateDefault() => new();
+    public static HyperToolConfig CreateDefault() => new()
+    {
+        VmConnectComputerName = HyperTool.Services.HyperVPowerShellService.RecommendedConsoleHost()
+    };
 }
 
 public sealed class CheckpointSettings

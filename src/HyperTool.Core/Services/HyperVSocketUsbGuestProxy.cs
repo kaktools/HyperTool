@@ -101,9 +101,11 @@ public sealed class HyperVSocketUsbGuestProxy : IDisposable
 
     private async Task HandleClientAsync(TcpClient tcpClient, CancellationToken cancellationToken)
     {
+        using var closeClient = UsbStreamRelay.CloseOnStop(tcpClient.Client, cancellationToken);
         await using var guestTcpStream = tcpClient.GetStream();
         using var hyperVSocket = new Socket((AddressFamily)34, SocketType.Stream, (ProtocolType)1);
 
+        using var closeTunnel = UsbStreamRelay.CloseOnStop(hyperVSocket, cancellationToken);
         using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         connectCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
         connectCts.Token.ThrowIfCancellationRequested();

@@ -14,10 +14,39 @@ public class NetworkWorkflowTests
     [InlineData(" LOCALHOST ")]
     [InlineData("::1")]
     [InlineData("127.0.0.1")]
-    public void LocalConsoleUsesLoopback(string host)
+    [InlineData("[::1]")]
+    [InlineData("localhost.")]
+    public void LoopbackSettingsMigrateToRecommendedHost(string host)
     {
-        Assert.Equal("localhost", HyperVPowerShellService.ConsoleTarget(host));
-        Assert.Equal("localhost", HyperVPowerShellService.ConsoleTarget(Environment.MachineName));
+        var target = HyperVPowerShellService.ConsoleTarget(host);
+        Assert.Equal(HyperVPowerShellService.RecommendedConsoleHost(), target);
+        Assert.Equal(Environment.MachineName, target.Split('.')[0]);
+        Assert.Equal(target, HyperVPowerShellService.ConsoleTarget(target));
+    }
+
+    [Fact]
+    public void UpgradingFrom303SavesRecommendedHostAndKeepsExplicitOverrides()
+    {
+        var config = new ConfigService();
+        var path = Path.GetTempFileName();
+        try
+        {
+            var recommended = HyperVPowerShellService.RecommendedConsoleHost();
+            Assert.Equal(recommended, HyperToolConfig.CreateDefault().VmConnectComputerName);
+            File.WriteAllText(path, """{"vmConnectComputerName":"localhost"}""");
+            Assert.Equal(recommended, config.LoadOrCreate(path).Config.VmConnectComputerName);
+            using var json = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            Assert.Equal(recommended, json.RootElement.GetProperty("vmConnectComputerName").GetString());
+            File.WriteAllText(path, """{"vmConnectComputerName":"vmserver.example"}""");
+            Assert.Equal("vmserver.example", config.LoadOrCreate(path).Config.VmConnectComputerName);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void ExplicitConsoleNamesArePreserved()
+    {
+        Assert.Equal(Environment.MachineName, HyperVPowerShellService.ConsoleTarget(Environment.MachineName));
         Assert.Equal("vmserver.example", HyperVPowerShellService.ConsoleTarget(" vmserver.example "));
     }
 

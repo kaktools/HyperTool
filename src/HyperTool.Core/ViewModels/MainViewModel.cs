@@ -39,9 +39,6 @@ public partial class MainViewModel : ViewModelBase
     private static readonly TimeSpan UsbDisconnectRecoveryProbeInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan UsbDisconnectRecoveryFreshnessWindow = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan VmOffDetachSuppressionLogInterval = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan VmConnectOpenRetryPollInterval = TimeSpan.FromMilliseconds(900);
-    private const int VmConnectOpenRetryPollAttempts = 10;
-    private static readonly TimeSpan VmConnectLaunchSettleDelay = TimeSpan.FromMilliseconds(850);
     private static readonly TimeSpan GuestVmNetworkSwitchCacheTtl = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan GuestVmNetworkResolutionCacheTtl = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan VmNetworkAdapterRuntimeCacheTtl = TimeSpan.FromSeconds(45);
@@ -973,7 +970,13 @@ public partial class MainViewModel : ViewModelBase
         MarkConfigDirty();
     }
 
-    partial void OnVmConnectComputerNameChanged(string value) => MarkConfigDirty();
+    public string ConsoleHostDisplay => $"VMConnect · {NormalizeVmConnectComputerName(VmConnectComputerName)}";
+
+    partial void OnVmConnectComputerNameChanged(string value)
+    {
+        OnPropertyChanged(nameof(ConsoleHostDisplay));
+        MarkConfigDirty();
+    }
 
     partial void OnUpdateCheckOnStartupChanged(bool value) => MarkConfigDirty();
 
@@ -1998,21 +2001,7 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
-    private async Task StartSelectedVmAsync()
-    {
-        await ExecuteBusyActionAsync("VM wird gestartet...", async token =>
-        {
-            await _hyperVService.StartVmAsync(SelectedVm!.Name, token);
-            AddNotification($"VM '{SelectedVm.Name}' gestartet.", "Success");
-
-            if (UiOpenConsoleAfterVmStart)
-            {
-                await OpenVmConsoleAfterStartAsync(SelectedVm.Name, token);
-                AddNotification($"Konsole für '{SelectedVm.Name}' geöffnet.", "Info");
-            }
-        });
-        await RefreshVmStatusAsync();
-    }
+    private Task StartSelectedVmAsync() => StartVmByNameAsync(SelectedVm?.Name);
 
     private async Task StopSelectedVmAsync()
     {
@@ -4981,18 +4970,7 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
-        await ExecuteBusyActionAsync("Default VM wird gestartet...", async token =>
-        {
-            await _hyperVService.StartVmAsync(targetVm, token);
-            AddNotification($"'{targetVm}' gestartet.", "Success");
-
-            if (UiOpenConsoleAfterVmStart)
-            {
-                await OpenVmConsoleAfterStartAsync(targetVm, token);
-                AddNotification($"Konsole für '{targetVm}' geöffnet.", "Info");
-            }
-        });
-        await RefreshVmStatusAsync();
+        await StartVmByNameAsync(targetVm);
     }
 
     private async Task StopDefaultVmAsync()
@@ -8186,21 +8164,7 @@ public partial class MainViewModel : ViewModelBase
         return ReloadConfigAsync();
     }
 
-    public async Task StartVmFromTrayAsync(string vmName)
-    {
-        await ExecuteBusyActionAsync($"VM '{vmName}' wird gestartet...", async token =>
-        {
-            await _hyperVService.StartVmAsync(vmName, token);
-            AddNotification($"VM '{vmName}' gestartet.", "Success");
-
-            if (UiOpenConsoleAfterVmStart)
-            {
-                await OpenVmConsoleAfterStartAsync(vmName, token);
-                AddNotification($"Konsole für '{vmName}' geöffnet.", "Info");
-            }
-        });
-        await RefreshVmStatusByNameAsync(vmName);
-    }
+    public Task StartVmFromTrayAsync(string vmName) => StartVmByNameAsync(vmName);
 
     public async Task StopVmFromTrayAsync(string vmName)
     {
@@ -10209,58 +10173,42 @@ public partial class MainViewModel : ViewModelBase
 
     private async Task StartVmByNameAsync(string? vmName)
     {
-        if (string.IsNullOrWhiteSpace(vmName))
-        {
-            return;
-        }
+        if (string.IsNullOrWhiteSpace(vmName) || IsBusy) return;
 
+        // Snapshot the launch target before the first await. The selection can change in the tray.
+        var host = NormalizeVmConnectComputerName(VmConnectComputerName);
+        var openConsole = UiOpenConsoleAfterVmStart;
+        var edit = openConsole && ShouldOpenConsoleWithSessionEdit(vmName);
         await ExecuteBusyActionAsync($"VM '{vmName}' wird gestartet...", async token =>
         {
-            await _hyperVService.StartVmAsync(vmName, token);
-            AddNotification($"VM '{vmName}' gestartet.", "Success");
-
-            if (UiOpenConsoleAfterVmStart)
-            {
-                await OpenVmConsoleAfterStartAsync(vmName, token);
-                AddNotification($"Konsole für '{vmName}' geöffnet.", "Info");
-            }
+            await VmLaunchWorkflow.RunAsync(
+                ct => _hyperVService.StartVmAsync(vmName, ct),
+                openConsole ? ct => _hyperVService.OpenVmConnectAsync(vmName, host, edit, ct) : null,
+                confirmed =>
+                {
+                    if (confirmed) AddNotification($"VM '{vmName}' gestartet.", "Success");
+                    else AddNotification($"Hyper-V hat den Start von '{vmName}' noch nicht bestätigt. Bitte Status prüfen.", "Warning");
+                }, token);
+            if (openConsole) AddNotification($"Konsole für '{vmName}' aufgerufen.", "Info");
         });
 
-        await RefreshVmStatusByNameAsync(vmName);
-    }
-
-    private async Task OpenVmConsoleAfterStartAsync(string vmName, CancellationToken cancellationToken)
-    {
-        await WaitForVmRunningBeforeConsoleOpenAsync(vmName, cancellationToken);
-        await Task.Delay(VmConnectLaunchSettleDelay, cancellationToken);
-        await _hyperVService.OpenVmConnectAsync(vmName, VmConnectComputerName, ShouldOpenConsoleWithSessionEdit(vmName), cancellationToken);
-    }
-
-    private async Task WaitForVmRunningBeforeConsoleOpenAsync(string vmName, CancellationToken cancellationToken)
-    {
-        for (var attempt = 0; attempt < VmConnectOpenRetryPollAttempts; attempt++)
+        // A slow status read must not hold the busy flag or change the current selection.
+        InvalidateVmNetworkAdapterRuntimeCache(vmName);
+        using var refresh = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCancellation.Token);
+        refresh.CancelAfter(TimeSpan.FromSeconds(5));
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            try
+            var info = await _hyperVService.GetVmAsync(vmName, refresh.Token).WaitAsync(refresh.Token);
+            if (info is null || refresh.IsCancellationRequested) return;
+            UpdateSingleVmRuntimeState(info);
+            if (string.Equals(SelectedVm?.Name, vmName, StringComparison.OrdinalIgnoreCase))
             {
-                var runtimeVms = await _hyperVService.GetVmsAsync(cancellationToken);
-                var runtimeState = runtimeVms
-                    .FirstOrDefault(vm => string.Equals(vm.Name, vmName, StringComparison.OrdinalIgnoreCase))?
-                    .State;
-
-                if (IsRunningState(runtimeState))
-                {
-                    return;
-                }
+                SelectedVmState = info.State;
+                SelectedVmCurrentSwitch = NormalizeSwitchDisplayName(info.CurrentSwitchName);
             }
-            catch
-            {
-                // Best effort: vmconnect open should not fail solely because runtime polling was transiently unavailable.
-            }
-
-            await Task.Delay(VmConnectOpenRetryPollInterval, cancellationToken);
+            NotifyTrayStateChanged();
         }
+        catch (Exception ex) { Log.Debug(ex, "Post-start status unavailable for {VmName}", vmName); }
     }
 
     private async Task RunNumLockWatcherAsync()

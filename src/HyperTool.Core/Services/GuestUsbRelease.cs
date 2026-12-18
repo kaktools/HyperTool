@@ -10,7 +10,7 @@ public static class GuestUsbRelease
     private static readonly Regex Endpoint = new(@"usbip://(?<host>[^\s/]+):(?<port>\d+)/(?<bus>\d+-\d+(?:\.\d+)*)(?=\s|$)", RegexOptions.IgnoreCase);
     private static readonly Regex Legacy = new(@"\bbusid\s+(\d+-\d+(?:\.\d+)*)\b", RegexOptions.IgnoreCase);
 
-    public static bool ShouldRelease(bool windowsEnding, bool disconnectOnExit) => windowsEnding || disconnectOnExit;
+    public static bool ShouldRunDetachCommands(bool windowsEnding, bool disconnectOnExit) => !windowsEnding && disconnectOnExit;
 
     // "usbip port" is the client's live import table. usbipd state describes the server instead.
     internal static Dictionary<int, string> ParsePorts(string output, IReadOnlySet<string> ownedBusIds, bool proxyRunning)

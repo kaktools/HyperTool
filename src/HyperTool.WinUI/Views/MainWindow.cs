@@ -1120,10 +1120,11 @@ public sealed class MainWindow : Window
         footerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var hostText = new TextBlock
         {
-            Text = $"VMConnect · {_viewModel.VmConnectComputerName}",
             Opacity = 0.8,
             VerticalAlignment = VerticalAlignment.Center
         };
+        hostText.SetBinding(TextBlock.TextProperty,
+            new Binding { Source = _viewModel, Path = new PropertyPath(nameof(MainViewModel.ConsoleHostDisplay)) });
         footerRow.Children.Add(hostText);
 
         var footerRightStack = new StackPanel
@@ -2001,17 +2002,29 @@ public sealed class MainWindow : Window
         hostTextBox.MinWidth = 420;
         hostTextBox.MaxWidth = 620;
         hostTextBox.HorizontalAlignment = HorizontalAlignment.Left;
-        hostTextBox.TextChanged += (_, _) => _viewModel.VmConnectComputerName = hostTextBox.Text;
         Grid.SetColumn(hostTextBox, 1);
         hostRow.Children.Add(hostTextBox);
 
         var useRecommendedHostNameButton = CreateIconButton("✦", "Auf empfohlenen Namen setzen", onClick: (_, _) =>
         {
-            var recommendedName = ResolveRecommendedVmConnectHostName();
+            var recommendedName = HyperVPowerShellService.RecommendedConsoleHost();
             hostTextBox.Text = recommendedName;
             _viewModel.VmConnectComputerName = recommendedName;
             _viewModel.PublishNotification($"VMConnect Host auf empfohlenen Namen gesetzt: {recommendedName}", "Info");
         });
+        var recommendedHost = HyperVPowerShellService.RecommendedConsoleHost();
+        ToolTipService.SetToolTip(useRecommendedHostNameButton, $"Empfohlen für VMConnect · {recommendedHost}");
+        void CheckConsoleHost()
+        {
+            useRecommendedHostNameButton.IsEnabled = !string.Equals(
+                hostTextBox.Text.Trim(), recommendedHost, StringComparison.OrdinalIgnoreCase);
+        }
+        hostTextBox.TextChanged += (_, _) =>
+        {
+            _viewModel.VmConnectComputerName = hostTextBox.Text;
+            CheckConsoleHost();
+        };
+        CheckConsoleHost();
         useRecommendedHostNameButton.Margin = new Thickness(4, 0, 0, 0);
         Grid.SetColumn(useRecommendedHostNameButton, 2);
         hostRow.Children.Add(useRecommendedHostNameButton);
@@ -2085,8 +2098,6 @@ public sealed class MainWindow : Window
 
         return node;
     }
-
-    private static string ResolveRecommendedVmConnectHostName() => "localhost";
 
     private static DataTemplate CreateCheckpointTreeItemTemplate()
     {
@@ -6276,6 +6287,7 @@ public sealed class MainWindow : Window
 
         try
         {
+            WindowsSessionEnd.CheckCommandStart();
             WindowsSessionEnd.CheckCommandStart();
             using var process = Process.Start(psi);
             if (process is null)

@@ -1323,6 +1323,8 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
 
     private static async Task<CommandResult> RunUtilityAsync(string fileName, string arguments, CancellationToken cancellationToken)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, WindowsSessionEnd.EndingToken);
+        cancellationToken = lifetime.Token;
         var startInfo = new ProcessStartInfo
         {
             FileName = fileName,
@@ -1417,6 +1419,8 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
 
     private static async Task<CommandResult> RunCommandAsync(IReadOnlyList<string> args, CancellationToken cancellationToken)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, WindowsSessionEnd.EndingToken);
+        cancellationToken = lifetime.Token;
         var startInfo = new ProcessStartInfo
         {
             FileName = ResolveExecutablePath(),
@@ -1627,6 +1631,8 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
 
     private static async Task<CommandResult> RunNativeUsbipCommandAsync(string fileName, IReadOnlyList<string> args, CancellationToken cancellationToken)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, WindowsSessionEnd.EndingToken);
+        cancellationToken = lifetime.Token;
         var startInfo = new ProcessStartInfo
         {
             FileName = fileName,
@@ -1644,9 +1650,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         Process process;
         try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (args.Count == 0 || args[0] is not ("port" or "detach"))
-                WindowsSessionEnd.CheckCommandStart(cancellationToken);
+            WindowsSessionEnd.CheckCommandStart(cancellationToken);
             process = Process.Start(startInfo)
                       ?? throw new InvalidOperationException("usbip konnte nicht gestartet werden.");
         }

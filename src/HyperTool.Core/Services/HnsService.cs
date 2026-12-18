@@ -24,6 +24,7 @@ public sealed class HnsService : IHnsService
                 Verb = "runas"
             };
 
+            WindowsSessionEnd.CheckCommandStart(cancellationToken);
             using var process = Process.Start(startInfo);
             if (process is null)
             {

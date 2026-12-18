@@ -143,13 +143,18 @@ public sealed class HyperVSocketUsbHostTunnel : IDisposable
 
         try
         {
+            using var closeTunnel = UsbStreamRelay.CloseOnStop(hyperVClient, cancellationToken);
             await using var hyperVStream = new NetworkStream(hyperVClient, ownsSocket: true);
             using var tcpClient = await ConnectLocalUsbipWithRetryAsync(cancellationToken);
+            using var closeServer = UsbStreamRelay.CloseOnStop(tcpClient.Client, cancellationToken);
             await using var tcpStream = tcpClient.GetStream();
 
             await UsbStreamRelay.RunAsync(hyperVStream, tcpStream, cancellationToken);
         }
         catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
         {
         }
         catch (IOException ex) when (TryGetSocketException(ex, out var socketEx)

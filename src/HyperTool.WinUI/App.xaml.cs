@@ -32,7 +32,7 @@ namespace HyperTool.WinUI;
 
 public sealed partial class App : Application
 {
-    private const string CurrentHostWhatsNewNoticeVersion = "v3.0.3";
+    private const string CurrentHostWhatsNewNoticeVersion = "v3.0.4";
     private const int HostUsbAutoRefreshFastSeconds = 2;
     private const int HostUsbAutoRefreshSlowSeconds = 3;
     private static readonly TimeSpan HostHyperVMonitorHeartbeatInterval = TimeSpan.FromMinutes(1);
@@ -472,9 +472,10 @@ public sealed partial class App : Application
                 $"Neue Version erkannt: {currentVersion}",
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
-                "Neu in HyperTool 3.0.3",
-                "• Beim Windows-Shutdown werden Hintergrundaufgaben und USB-Verbindungen frühzeitig beendet.",
-                "• HyperTool startet beim Herunterfahren keine USB-Statusabfrage und keine neue Rechteanforderung."
+                "Neu in HyperTool 3.0.4",
+                "• VMConnect verwendet wieder den empfohlenen Computernamen. Eigene Servernamen bleiben erhalten.",
+                "• Nach dem VM-Start öffnet sich die Konsole ohne vorherige Abfrage aller VMs.",
+                "• Beim Herunterfahren schließt HyperTool die aktiven USB-Tunnel."
             });
 
             var dialog = new ContentDialog
@@ -2365,6 +2366,7 @@ public sealed partial class App : Application
 
     private void OnWindowsSessionEnd()
     {
+        WindowsSessionEnd.ConfirmEnd();
         if (Interlocked.Exchange(ref _sessionEndStarted, 1) != 0) return;
         _isExitRequested = true;
         try
@@ -5058,6 +5060,7 @@ public sealed partial class App : Application
 
             var workingDirectory = Path.GetDirectoryName(currentExePath);
 
+            WindowsSessionEnd.CheckCommandStart();
             using var process = Process.Start(new ProcessStartInfo
             {
                 FileName = currentExePath,
