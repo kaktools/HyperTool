@@ -384,7 +384,7 @@ internal sealed class TrayControlCenterService : ITrayControlCenterService
         _selectedSwitchName = string.IsNullOrWhiteSpace(switchName) ? null : switchName;
         UpdateWindowView();
 
-        if (_isBusy || string.IsNullOrWhiteSpace(_selectedSwitchName) || _connectVmToSwitchAction is null)
+        if (_isBusy || _isVmNetworkDataLoading || _vmAdapters.Count == 0 || string.IsNullOrWhiteSpace(_selectedSwitchName) || _connectVmToSwitchAction is null)
         {
             return;
         }
@@ -406,9 +406,8 @@ internal sealed class TrayControlCenterService : ITrayControlCenterService
         var selectedSwitch = _selectedSwitchName;
         ExecuteAction(async () =>
         {
-            var adapterName = _vmAdapters.Count > 1 ? _selectedVmAdapterName : null;
-            await _connectVmToSwitchAction(vm.Name, selectedSwitch, adapterName);
-            await RefreshDataAsync();
+            await _connectVmToSwitchAction(vm.Name, selectedSwitch, selectedAdapter?.Name);
+            await RefreshDataAsync(refreshBackend: false);
             await RefreshSelectedVmAdaptersAsync();
             SyncSelectedSwitchWithVm();
             UpdateWindowView();
@@ -625,8 +624,11 @@ internal sealed class TrayControlCenterService : ITrayControlCenterService
         _ = RunBackgroundRefreshAsync();
     }
 
+    private int _adapterRequest;
+
     private async Task RefreshSelectedVmAdaptersAsync()
     {
+        var request = ++_adapterRequest;
         _vmAdapters.Clear();
 
         var vm = GetSelectedVm();
@@ -641,6 +643,7 @@ internal sealed class TrayControlCenterService : ITrayControlCenterService
         try
         {
             var adapters = await _getVmAdapters(vm.Name).WaitAsync(VmAdapterRefreshTimeout);
+            if (request != _adapterRequest || GetSelectedVm()?.Name != vm.Name) return;
             var seenAdapterNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var adapter in adapters
                 .Where(adapter => adapter is not null && !string.IsNullOrWhiteSpace(adapter.Name))
@@ -661,12 +664,13 @@ internal sealed class TrayControlCenterService : ITrayControlCenterService
         }
         finally
         {
-            _isVmNetworkDataLoading = false;
+            if (request == _adapterRequest) _isVmNetworkDataLoading = false;
         }
 
+        if (request != _adapterRequest) return;
         if (_vmAdapters.Count <= 1)
         {
-            _selectedVmAdapterName = null;
+            _selectedVmAdapterName = _vmAdapters.FirstOrDefault()?.Name;
             return;
         }
 
@@ -749,7 +753,7 @@ internal sealed class TrayControlCenterService : ITrayControlCenterService
             string.Equals(adapter.Name, _selectedVmAdapterName, StringComparison.OrdinalIgnoreCase));
         var runtimeSwitch = NormalizeSwitchDisplayName(selectedAdapter?.SwitchName ?? vm.RuntimeSwitchName);
         var runtimeMatch = _switches.FirstOrDefault(vmSwitch => string.Equals(vmSwitch.Name, runtimeSwitch, StringComparison.OrdinalIgnoreCase));
-        _selectedSwitchName = runtimeMatch?.Name ?? _switches.FirstOrDefault()?.Name;
+        _selectedSwitchName = runtimeMatch?.Name;
     }
 
     private void UpdateWindowTheme()
@@ -1184,6 +1188,7 @@ internal sealed class TrayControlCenterService : ITrayControlCenterService
             CreateNoWindow = true
         };
 
+        if (HyperTool.Services.WindowsSessionEnd.IsPending) return new ProcessResult(1, string.Empty, string.Empty);
         using var process = Process.Start(startInfo);
         if (process is null)
         {

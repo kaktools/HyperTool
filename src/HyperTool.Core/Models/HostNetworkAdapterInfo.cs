@@ -14,6 +14,10 @@ public sealed class HostNetworkAdapterInfo
 
     public string DnsServers { get; set; } = string.Empty;
 
+    public string NetworkProfileName { get; set; } = string.Empty;
+
+    public int InterfaceIndex { get; set; }
+
     public string NetworkProfileCategory { get; set; } = string.Empty;
 
     public bool HasGateway => !string.IsNullOrWhiteSpace(Gateway);

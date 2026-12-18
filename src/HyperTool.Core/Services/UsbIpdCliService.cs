@@ -140,6 +140,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
 
         try
         {
+            if (IsShutdownCleanupModeActive()) return devices;
             var portResult = await RunNativeUsbipCommandWithFallbackAsync(["port"], cancellationToken);
             if (portResult.ExitCode == 0)
             {
@@ -175,6 +176,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
             throw new ArgumentException("Host-Adresse darf nicht leer sein.", nameof(hostAddress));
         }
 
+        if (IsShutdownCleanupModeActive()) throw new OperationCanceledException("USB/IP wird beendet.");
         var result = await RunNativeUsbipCommandWithFallbackAsync([
             "attach",
             "-r",
@@ -184,6 +186,20 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         ], cancellationToken);
 
         EnsureSuccess(result, $"USB-Gerät mit BUSID '{busId}' konnte nicht vom Host '{hostAddress}' angehängt werden.");
+    }
+
+    public static async Task<string> ReadGuestPortsAsync(CancellationToken token)
+    {
+        var result = await RunNativeUsbipCommandWithFallbackAsync(["port"], token);
+        EnsureSuccess(result, "USB/IP-Ports im Gast konnten nicht gelesen werden.");
+        return result.StandardOutput;
+    }
+
+    public static async Task DetachGuestPortAsync(int port, CancellationToken token)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(port);
+        var result = await RunNativeUsbipCommandWithFallbackAsync(["detach", "-p", port.ToString()], token);
+        EnsureSuccess(result, $"USB/IP-Port {port} konnte nicht getrennt werden.");
     }
 
     public async Task DetachFromHostAsync(string busId, string? hostAddress, CancellationToken cancellationToken)
@@ -196,19 +212,9 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
                 throw new ArgumentException("BUSID darf nicht leer sein.", nameof(busId));
             }
 
-            var portResult = await RunNativeUsbipCommandWithFallbackAsync(["port"], cancellationToken);
-
-            EnsureSuccess(portResult, "USB-Ports im Guest konnten nicht geladen werden.");
-
-            var mappedPort = FindPortForBusId(portResult.StandardOutput, normalizedBusId);
-            if (mappedPort is null)
-            {
-                return;
-            }
-
-            var detachResult = await RunNativeUsbipCommandWithFallbackAsync(["detach", "-p", mappedPort.Value.ToString()], cancellationToken);
-
-            EnsureSuccess(detachResult, $"USB-Gerät mit BUSID '{normalizedBusId}' konnte nicht getrennt werden.");
+            var portOutput = await ReadGuestPortsAsync(cancellationToken);
+            var mappedPort = FindPortForBusId(portOutput, normalizedBusId);
+            if (mappedPort.HasValue) await DetachGuestPortAsync(mappedPort.Value, cancellationToken);
         }
         catch (Exception ex)
         {
@@ -353,6 +359,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
 
     private async Task<CommandResult> RunCommandViaElevatedSessionAsync(IReadOnlyList<string> args, CancellationToken cancellationToken)
     {
+        WindowsSessionEnd.CheckCommandStart(cancellationToken);
         if (_elevatedSessionUnavailable)
         {
             if (IsShutdownCleanupModeActive())
@@ -479,6 +486,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
             Process process;
             try
             {
+                WindowsSessionEnd.CheckCommandStart(cancellationToken);
                 process = Process.Start(startInfo)
                           ?? throw new InvalidOperationException("Elevated USB-Worker konnte nicht gestartet werden.");
             }
@@ -1309,7 +1317,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
 
     private static bool IsSystemShutdownInProgress()
     {
-        return Environment.HasShutdownStarted
+        return WindowsSessionEnd.IsPending || Environment.HasShutdownStarted
                || AppDomain.CurrentDomain.IsFinalizingForUnload();
     }
 
@@ -1330,6 +1338,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         Process process;
         try
         {
+            WindowsSessionEnd.CheckCommandStart(cancellationToken);
             process = Process.Start(startInfo)
                       ?? throw new InvalidOperationException($"{fileName} konnte nicht gestartet werden.");
         }
@@ -1376,6 +1385,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         Process process;
         try
         {
+            WindowsSessionEnd.CheckCommandStart(cancellationToken);
             process = Process.Start(startInfo)
                       ?? throw new InvalidOperationException($"{fileName} konnte nicht mit Administratorrechten gestartet werden.");
         }
@@ -1426,6 +1436,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         Process process;
         try
         {
+            WindowsSessionEnd.CheckCommandStart(cancellationToken);
             process = Process.Start(startInfo)
                       ?? throw new InvalidOperationException("usbipd konnte nicht gestartet werden.");
         }
@@ -1481,6 +1492,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         Process process;
         try
         {
+            WindowsSessionEnd.CheckCommandStart(cancellationToken);
             process = Process.Start(startInfo)
                       ?? throw new InvalidOperationException("WSL konnte nicht gestartet werden.");
         }
@@ -1632,6 +1644,9 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         Process process;
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (args.Count == 0 || args[0] is not ("port" or "detach"))
+                WindowsSessionEnd.CheckCommandStart(cancellationToken);
             process = Process.Start(startInfo)
                       ?? throw new InvalidOperationException("usbip konnte nicht gestartet werden.");
         }
@@ -1743,6 +1758,7 @@ public sealed class UsbIpdCliService : IUsbIpService, IDisposable
         Process process;
         try
         {
+            WindowsSessionEnd.CheckCommandStart(cancellationToken);
             process = Process.Start(startInfo)
                       ?? throw new InvalidOperationException("usbipd konnte nicht mit Administratorrechten gestartet werden.");
         }

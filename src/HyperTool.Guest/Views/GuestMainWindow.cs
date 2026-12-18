@@ -40,8 +40,6 @@ internal sealed class GuestMainWindow : Window
     public const int DefaultWindowHeight = 865;
     private const string ToolRestartIcon = "↻";
     private const string ToolRestartLabel = "Tool neu starten";
-    private const int GuestSplashMinVisibleMs = 900;
-    private const int GuestSplashStatusCycleMs = 420;
     private const string UpdateOwner = "KaKTools";
     private const string UpdateRepo = "HyperTool";
     private const string GuestInstallerAssetHint = "HyperTool-Guest-Setup";
@@ -65,20 +63,14 @@ internal sealed class GuestMainWindow : Window
     private readonly Func<Task<IReadOnlyList<HostSharedFolderDefinition>>> _fetchHostSharedFoldersAsync;
     private readonly Func<Task<GuestVmNetworkOverviewResult>> _fetchGuestVmNetworkOverviewAsync;
     private readonly Func<string, string, Task<GuestVmNetworkSwitchCommandResult>> _switchGuestVmNetworkAsync;
-    private readonly Func<Task> _refreshAfterGuestVmNetworkSwitchAsync;
     private bool _isUsbClientAvailable;
     private readonly IUpdateService _updateService = new GitHubUpdateService();
 
     private readonly List<Button> _navButtons = [];
     private readonly ContentPresenter _pageContent = new();
     private readonly Border _overlay = new();
-    private readonly Border _overlayCard = new();
-    private readonly TextBlock _overlayTitle = new();
     private readonly TextBlock _overlayText = new();
-    private readonly ProgressBar _overlayProgressBar = new();
-    private TextBlock? _reloadOverlayStatusText;
     private readonly RotateTransform _logoRotateTransform = new();
-    private readonly Storyboard _overlayAmbientStoryboard = new();
 
     private readonly ObservableCollection<string> _notifications = [];
     private readonly Border _notificationSummaryBorder = new();
@@ -186,7 +178,7 @@ internal sealed class GuestMainWindow : Window
     private readonly CheckBox _debugLoggingCheckBox = new() { Content = "Debug-Logging aktivieren" };
     private readonly CheckBox _useHyperVSocketCheckBox = new() { Content = "Hyper-V Socket verwenden (bevorzugt)" };
     private readonly CheckBox _usbAutoConnectCheckBox = new() { Content = "Gerät automatisch verbinden" };
-    private readonly CheckBox _usbDisconnectOnExitCheckBox = new() { Content = "Beim Beenden trennen" };
+    private readonly CheckBox _usbDisconnectOnExitCheckBox = new() { Content = "Beim Beenden der App trennen" };
     private readonly Border _usbHostAddressEditorCard = new()
     {
         BorderThickness = new Thickness(1),
@@ -314,7 +306,6 @@ internal sealed class GuestMainWindow : Window
         Func<Task<IReadOnlyList<HostSharedFolderDefinition>>> fetchHostSharedFoldersAsync,
         Func<Task<GuestVmNetworkOverviewResult>> fetchGuestVmNetworkOverviewAsync,
         Func<string, string, Task<GuestVmNetworkSwitchCommandResult>> switchGuestVmNetworkAsync,
-        Func<Task> refreshAfterGuestVmNetworkSwitchAsync,
         bool isUsbClientAvailable,
         GuestVmNetworkOverviewResult? initialGuestVmNetworkOverview)
     {
@@ -331,7 +322,6 @@ internal sealed class GuestMainWindow : Window
         _fetchHostSharedFoldersAsync = fetchHostSharedFoldersAsync;
         _fetchGuestVmNetworkOverviewAsync = fetchGuestVmNetworkOverviewAsync;
         _switchGuestVmNetworkAsync = switchGuestVmNetworkAsync;
-        _refreshAfterGuestVmNetworkSwitchAsync = refreshAfterGuestVmNetworkSwitchAsync;
         _isUsbClientAvailable = isUsbClientAvailable;
         _initialGuestVmNetworkOverview = initialGuestVmNetworkOverview;
 
@@ -444,9 +434,6 @@ internal sealed class GuestMainWindow : Window
 
         _overlay.Background = HyperTool.WinUI.Views.LifecycleVisuals.CreateRootBackgroundBrush();
 
-        _overlayCard.Background = HyperTool.WinUI.Views.LifecycleVisuals.CreateCardSurfaceBrush();
-        _overlayCard.BorderBrush = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.CardBorder);
-        _overlayTitle.Foreground = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.TextPrimary);
         _overlayText.Foreground = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.TextSecondary);
 
         ApplyUsbHostSearchStatusColor();
@@ -474,35 +461,15 @@ internal sealed class GuestMainWindow : Window
 
             _overlay.Visibility = Visibility.Visible;
             _overlay.Opacity = 1;
-            _overlayProgressBar.Value = 8;
 
-            var startupStart = Stopwatch.StartNew();
-            var statusIndex = 0;
-            while (startupStart.ElapsedMilliseconds < GuestSplashMinVisibleMs)
-            {
-                var status = HyperTool.WinUI.Views.LifecycleVisuals.StartupStatusMessages[
-                    statusIndex % HyperTool.WinUI.Views.LifecycleVisuals.StartupStatusMessages.Length];
-                _overlayText.Text = status;
-
-                _overlayProgressBar.Value = Math.Min(92, 8 + (statusIndex * 17));
-                statusIndex++;
-
-                var remaining = GuestSplashMinVisibleMs - startupStart.ElapsedMilliseconds;
-                var delay = (int)Math.Min(GuestSplashStatusCycleMs, remaining);
-                if (delay > 0)
-                {
-                    await Task.Delay(delay);
-                }
-            }
-
-            _overlayText.Text = "Starte HyperTool Guest Oberfläche …";
-            _overlayProgressBar.Value = 100;
+            _overlayText.Text = "Guest wird gestartet …";
+            await Task.Delay(620);
 
             var fadeOut = new DoubleAnimation
             {
                 From = 1,
                 To = 0,
-                Duration = TimeSpan.FromMilliseconds(420),
+                Duration = TimeSpan.FromMilliseconds(180),
                 EasingFunction = HyperTool.WinUI.Views.LifecycleVisuals.CreateEaseInOut(),
                 EnableDependentAnimation = true
             };
@@ -520,7 +487,7 @@ internal sealed class GuestMainWindow : Window
                     {
                         From = 0,
                         To = 1,
-                        Duration = TimeSpan.FromMilliseconds(420),
+                        Duration = TimeSpan.FromMilliseconds(180),
                         EasingFunction = HyperTool.WinUI.Views.LifecycleVisuals.CreateEaseOut(),
                         EnableDependentAnimation = true
                     };
@@ -533,7 +500,8 @@ internal sealed class GuestMainWindow : Window
 
             story.Begin();
 
-            await Task.Delay(460);
+            await Task.Delay(205);
+            story.Stop();
         }
         finally
         {
@@ -560,7 +528,6 @@ internal sealed class GuestMainWindow : Window
             }
         }
 
-        _overlayProgressBar.Value = 100;
         _overlay.Opacity = 0;
         _overlay.Visibility = Visibility.Collapsed;
         _startupMainElements = null;
@@ -585,8 +552,7 @@ internal sealed class GuestMainWindow : Window
 
         _overlay.Visibility = Visibility.Visible;
         _overlay.Opacity = 1;
-        _overlayText.Text = HyperTool.WinUI.Views.LifecycleVisuals.StartupStatusMessages[0];
-        _overlayProgressBar.Value = 8;
+        _overlayText.Text = "Guest wird gestartet …";
     }
 
     public void PrepareLifecycleGuard(string statusText)
@@ -611,7 +577,6 @@ internal sealed class GuestMainWindow : Window
         _overlayText.Text = string.IsNullOrWhiteSpace(statusText)
             ? "Design wird neu geladen …"
             : statusText.Trim();
-        _overlayProgressBar.Value = 64;
     }
 
     public async Task DismissLifecycleGuardAsync()
@@ -706,40 +671,10 @@ internal sealed class GuestMainWindow : Window
 
     public async Task PlayThemeReloadSplashAsync(string targetTheme)
     {
-        try
-        {
-            _overlayAmbientStoryboard.Stop();
-        }
-        catch
-        {
-        }
-
-        var reloadOverlay = BuildReloadOverlayContent();
-        _overlay.Child = reloadOverlay.Root;
-        _reloadOverlayStatusText = reloadOverlay.StatusText;
+        _overlayText.Text = "Design wird aktualisiert …";
         _overlay.Visibility = Visibility.Visible;
-        _overlay.Opacity = 0;
-        _reloadOverlayStatusText.Text = "Layout wird aktualisiert …";
-
-        var fadeIn = new DoubleAnimation
-        {
-            From = 0,
-            To = 1,
-            Duration = TimeSpan.FromMilliseconds(130),
-            EasingFunction = HyperTool.WinUI.Views.LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-
-        var showStoryboard = new Storyboard();
-        Storyboard.SetTarget(fadeIn, _overlay);
-        Storyboard.SetTargetProperty(fadeIn, "Opacity");
-        showStoryboard.Children.Add(fadeIn);
-        showStoryboard.Begin();
-
-        await Task.Delay(154);
-
-        _reloadOverlayStatusText.Text = "Design wird neu geladen …";
-        await Task.Delay(1000);
+        _overlay.Opacity = 1;
+        await Task.Delay(200);
     }
 
     private void TryApplyInitialWindowSize()
@@ -1011,21 +946,7 @@ internal sealed class GuestMainWindow : Window
             Width = 28,
             Height = 28
         });
-        titleRow.Children.Add(new TextBlock
-        {
-            Text = "HyperTool",
-            FontSize = 21,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
-        });
-        titleRow.Children.Add(new Border
-        {
-            Background = Application.Current.Resources["AccentSoftBrush"] as Brush,
-            CornerRadius = new CornerRadius(5), Padding = new Thickness(8, 3, 8, 3),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock { Text = "GUEST   /   V3", FontSize = 11,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Foreground = Application.Current.Resources["AccentStrongBrush"] as Brush }
-        });
+        titleRow.Children.Add(WorkspaceControls.Wordmark(true));
         titleStack.Children.Add(titleRow);
         _headerSubtitleText = new TextBlock
         {
@@ -1305,488 +1226,7 @@ internal sealed class GuestMainWindow : Window
         return bottom;
     }
 
-    private UIElement BuildOverlayContent()
-    {
-        var overlayRoot = new Grid
-        {
-            Background = HyperTool.WinUI.Views.LifecycleVisuals.CreateRootBackgroundBrush()
-        };
-
-        var focusLayerPrimary = new Ellipse
-        {
-            Width = 820,
-            Height = 820,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Fill = HyperTool.WinUI.Views.LifecycleVisuals.CreateCenterFocusBrush(HyperTool.WinUI.Views.LifecycleVisuals.BackgroundFocusSecondary)
-        };
-        overlayRoot.Children.Add(focusLayerPrimary);
-
-        var focusLayerSecondary = new Ellipse
-        {
-            Width = 620,
-            Height = 620,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(88, -52, -88, 52),
-            Fill = HyperTool.WinUI.Views.LifecycleVisuals.CreateCenterFocusBrush(HyperTool.WinUI.Views.LifecycleVisuals.BackgroundFocusTertiary),
-            Opacity = 0.54
-        };
-        overlayRoot.Children.Add(focusLayerSecondary);
-
-        overlayRoot.Children.Add(new Rectangle
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            Fill = HyperTool.WinUI.Views.LifecycleVisuals.CreateVignetteBrush(0x78)
-        });
-
-        BuildOverlayNetworkLayer(overlayRoot);
-        BuildOverlayAmbientBands(overlayRoot);
-
-        var splashVersionText = new TextBlock
-        {
-            Text = HyperTool.WinUI.Views.LifecycleVisuals.ResolveDisplayVersion(ResolveGuestVersionText()),
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 20, 14),
-            FontSize = 12,
-            Opacity = 0.72,
-            Foreground = new SolidColorBrush(Color.FromArgb(0xC8, 0x9B, 0xB7, 0xD7))
-        };
-        overlayRoot.Children.Add(splashVersionText);
-
-        var splashCopyrightText = new TextBlock
-        {
-            Text = "Copyright: KaKTools",
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(20, 0, 0, 14),
-            FontSize = 12,
-            Opacity = 0.72,
-            Foreground = new SolidColorBrush(Color.FromArgb(0xC8, 0x9B, 0xB7, 0xD7))
-        };
-        overlayRoot.Children.Add(splashCopyrightText);
-
-        _overlayCard.Width = 520;
-        _overlayCard.Height = double.NaN;
-        _overlayCard.Padding = new Thickness(30, 28, 30, 24);
-        _overlayCard.CornerRadius = new CornerRadius(24);
-        _overlayCard.HorizontalAlignment = HorizontalAlignment.Center;
-        _overlayCard.VerticalAlignment = VerticalAlignment.Center;
-        _overlayCard.Background = HyperTool.WinUI.Views.LifecycleVisuals.CreateCardSurfaceBrush();
-        _overlayCard.BorderBrush = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.CardBorder);
-        _overlayCard.BorderThickness = new Thickness(1);
-        _overlayCard.Shadow = new ThemeShadow();
-
-        var innerFrame = new Border
-        {
-            CornerRadius = new CornerRadius(20),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.CardInnerOutline),
-            Background = HyperTool.WinUI.Views.LifecycleVisuals.CreateCardInnerBrush(),
-            Padding = new Thickness(20, 18, 20, 16)
-        };
-
-        _overlayTitle.Text = "HyperTool Guest";
-        _overlayTitle.FontSize = 30;
-        _overlayTitle.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-        _overlayTitle.HorizontalAlignment = HorizontalAlignment.Center;
-        _overlayTitle.Foreground = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.TextPrimary);
-
-        _overlayText.FontSize = 13;
-        _overlayText.HorizontalAlignment = HorizontalAlignment.Center;
-        _overlayText.TextAlignment = TextAlignment.Center;
-        _overlayText.Opacity = 0.94;
-        _overlayText.Margin = new Thickness(0, 6, 0, 2);
-
-        _overlayProgressBar.Height = 10;
-        _overlayProgressBar.Minimum = 0;
-        _overlayProgressBar.Maximum = 100;
-        _overlayProgressBar.Value = 8;
-        _overlayProgressBar.CornerRadius = new CornerRadius(5);
-        _overlayProgressBar.Foreground = HyperTool.WinUI.Views.LifecycleVisuals.CreateProgressBrush();
-        _overlayProgressBar.Background = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.ProgressTrack);
-        _overlayProgressBar.Margin = new Thickness(8, 6, 8, 0);
-
-        var stack = new StackPanel
-        {
-            VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Spacing = 12,
-            Children =
-            {
-                new Grid
-                {
-                    Width = 122,
-                    Height = 122,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Children =
-                    {
-                        new Ellipse
-                        {
-                            Width = 122,
-                            Height = 122,
-                            Fill = new RadialGradientBrush
-                            {
-                                Center = new Windows.Foundation.Point(0.5, 0.5),
-                                GradientOrigin = new Windows.Foundation.Point(0.5, 0.5),
-                                RadiusX = 0.5,
-                                RadiusY = 0.5,
-                                GradientStops =
-                                {
-                                    new GradientStop { Color = Color.FromArgb(0x22, 0x72, 0xC4, 0xFF), Offset = 0.0 },
-                                    new GradientStop { Color = Color.FromArgb(0x00, 0x72, 0xC4, 0xFF), Offset = 1.0 }
-                                }
-                            },
-                            Opacity = 0.30
-                        },
-                        new Ellipse
-                        {
-                            Width = 108,
-                            Height = 108,
-                            StrokeThickness = 1.1,
-                            Stroke = new SolidColorBrush(Color.FromArgb(0x78, 0x88, 0xD1, 0xFF)),
-                            Opacity = 0.36
-                        },
-                        new Border
-                        {
-                            Width = 98,
-                            Height = 98,
-                            CornerRadius = new CornerRadius(49),
-                            Background = new SolidColorBrush(Color.FromArgb(0x64, 0x66, 0xC3, 0xFF)),
-                            Opacity = 0.28
-                        },
-                        new Image
-                        {
-                            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/HyperTool.Guest.Icon.Transparent.png")),
-                            Width = 68,
-                            Height = 68,
-                            HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center
-                        }
-                    }
-                },
-                _overlayTitle,
-                _overlayText,
-                _overlayProgressBar
-            }
-        };
-
-        innerFrame.Child = stack;
-        _overlayCard.Child = innerFrame;
-
-        overlayRoot.Children.Add(_overlayCard);
-
-        try
-        {
-            _overlayAmbientStoryboard.Begin();
-        }
-        catch
-        {
-        }
-
-        return overlayRoot;
-    }
-
-    private (UIElement Root, TextBlock StatusText) BuildReloadOverlayContent()
-    {
-        var overlayRoot = new Grid
-        {
-            Background = HyperTool.WinUI.Views.LifecycleVisuals.CreateRootBackgroundBrush()
-        };
-
-        overlayRoot.Children.Add(new TextBlock
-        {
-            Text = "Copyright: KaKTools",
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(20, 0, 0, 14),
-            FontSize = 12,
-            Opacity = 0.72,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xC8, 0x9B, 0xB7, 0xD7))
-        });
-
-        overlayRoot.Children.Add(new TextBlock
-        {
-            Text = ResolveGuestVersionText(),
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 20, 14),
-            FontSize = 12,
-            Opacity = 0.72,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xC8, 0x9B, 0xB7, 0xD7))
-        });
-
-        overlayRoot.Children.Add(new Rectangle
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            Fill = HyperTool.WinUI.Views.LifecycleVisuals.CreateVignetteBrush(0x78)
-        });
-
-        var statusText = new TextBlock
-        {
-            FontSize = 13,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center,
-            Foreground = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.TextSecondary),
-            Opacity = 0.95,
-            Margin = new Thickness(0)
-        };
-
-        var card = new Border
-        {
-            Width = 420,
-            Height = double.NaN,
-            Padding = new Thickness(24, 22, 24, 18),
-            CornerRadius = new CornerRadius(20),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Background = HyperTool.WinUI.Views.LifecycleVisuals.CreateCardSurfaceBrush(),
-            BorderBrush = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.CardBorder),
-            BorderThickness = new Thickness(1),
-            Shadow = new ThemeShadow()
-        };
-
-        card.Child = new StackPanel
-        {
-            Spacing = 10,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            Children =
-            {
-                new Image
-                {
-                    Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/HyperTool.Guest.Icon.Transparent.png")),
-                    Width = 54,
-                    Height = 54,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Opacity = 0.95
-                },
-                new TextBlock
-                {
-                    Text = "HyperTool Guest",
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    FontSize = 24,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    Foreground = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.TextPrimary)
-                },
-                statusText,
-                new ProgressRing
-                {
-                    Width = 30,
-                    Height = 30,
-                    IsActive = true,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0x8D, 0xCF, 0xFF)),
-                    Margin = new Thickness(0, 2, 0, 0)
-                }
-            }
-        };
-
-        overlayRoot.Children.Add(card);
-        return (overlayRoot, statusText);
-    }
-
-    private void BuildOverlayAmbientBands(Grid root)
-    {
-        var canvas = new Canvas { IsHitTestVisible = false };
-
-        var band1 = CreateOverlayMovingBand(660, 44, 0.06, -14, -800, 1180, 7000, 0);
-        var band2 = CreateOverlayMovingBand(520, 32, 0.04, -10, -760, 1140, 7600, 1200);
-
-        Canvas.SetTop(band1, 152);
-        Canvas.SetTop(band2, 476);
-
-        canvas.Children.Add(band1);
-        canvas.Children.Add(band2);
-
-        root.Children.Add(canvas);
-    }
-
-    private void BuildOverlayNetworkLayer(Grid root)
-    {
-        var canvas = new Canvas { IsHitTestVisible = false };
-
-        var nodes = new[]
-        {
-            (X: 236.0, Y: 260.0, Size: 9.8, Highlight: true, Label: "Host"),
-            (X: 504.0, Y: 316.0, Size: 8.6, Highlight: true, Label: "Hyper-V"),
-            (X: 642.0, Y: 294.0, Size: 8.4, Highlight: false, Label: (string?)null),
-            (X: 780.0, Y: 274.0, Size: 9.4, Highlight: true, Label: "VM"),
-            (X: 914.0, Y: 312.0, Size: 8.2, Highlight: false, Label: "Client"),
-            (X: 1006.0, Y: 346.0, Size: 8.0, Highlight: false, Label: "Target"),
-            (X: 422.0, Y: 388.0, Size: 7.2, Highlight: false, Label: (string?)null),
-            (X: 838.0, Y: 392.0, Size: 7.2, Highlight: false, Label: (string?)null)
-        };
-
-        foreach (var node in nodes)
-        {
-            var circle = new Ellipse
-            {
-                Width = node.Size,
-                Height = node.Size,
-                Fill = new SolidColorBrush(node.Highlight
-                    ? Color.FromArgb(0xD6, 0x67, 0xBF, 0xF8)
-                    : HyperTool.WinUI.Views.LifecycleVisuals.NodeColor),
-                Stroke = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.NodeStroke),
-                StrokeThickness = node.Highlight ? 1.0 : 0.9,
-                Opacity = node.Highlight ? 0.66 : 0.52
-            };
-            Canvas.SetLeft(circle, node.X - (node.Size / 2));
-            Canvas.SetTop(circle, node.Y - (node.Size / 2));
-            canvas.Children.Add(circle);
-
-            if (!string.IsNullOrWhiteSpace(node.Label))
-            {
-                var label = new TextBlock
-                {
-                    Text = node.Label,
-                    FontSize = 11,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    Opacity = 0.58,
-                    Foreground = new SolidColorBrush(Color.FromArgb(0xC2, 0xA6, 0xC4, 0xE3))
-                };
-                Canvas.SetLeft(label, node.X - 24);
-                Canvas.SetTop(label, node.Y + 13);
-                canvas.Children.Add(label);
-            }
-        }
-
-        var links = new (int From, int To)[]
-        {
-            (0,4), (4,1), (1,5), (5,2), (2,6), (6,3), (1,7), (7,3)
-        };
-
-        for (var i = 0; i < links.Length; i++)
-        {
-            var (from, to) = links[i];
-            if (from < 0 || from >= nodes.Length || to < 0 || to >= nodes.Length)
-            {
-                continue;
-            }
-
-            var a = nodes[from];
-            var b = nodes[to];
-
-            var line = new Line
-            {
-                X1 = a.X,
-                Y1 = a.Y,
-                X2 = b.X,
-                Y2 = b.Y,
-                Stroke = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.LineColor),
-                StrokeThickness = 0.8,
-                Opacity = 0.0
-            };
-            canvas.Children.Add(line);
-
-            var lineAppear = new DoubleAnimation
-            {
-                From = 0.0,
-                To = 0.34,
-                Duration = TimeSpan.FromMilliseconds(340),
-                BeginTime = TimeSpan.FromMilliseconds(170 + (i * 140)),
-                FillBehavior = FillBehavior.HoldEnd,
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(lineAppear, line);
-            Storyboard.SetTargetProperty(lineAppear, "Opacity");
-            _overlayAmbientStoryboard.Children.Add(lineAppear);
-
-            var pulse = new Ellipse
-            {
-                Width = 3,
-                Height = 3,
-                Fill = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.PulseColor),
-                Opacity = 0.0
-            };
-            Canvas.SetLeft(pulse, a.X - 1.5);
-            Canvas.SetTop(pulse, a.Y - 1.5);
-            canvas.Children.Add(pulse);
-
-            var pulseFade = new DoubleAnimation
-            {
-                From = 0.0,
-                To = 0.28,
-                Duration = TimeSpan.FromMilliseconds(220),
-                BeginTime = TimeSpan.FromMilliseconds(560 + (i * 120)),
-                FillBehavior = FillBehavior.HoldEnd,
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(pulseFade, pulse);
-            Storyboard.SetTargetProperty(pulseFade, "Opacity");
-            _overlayAmbientStoryboard.Children.Add(pulseFade);
-
-            var pulseX = new DoubleAnimation
-            {
-                From = a.X - 1.5,
-                To = b.X - 1.5,
-                Duration = TimeSpan.FromMilliseconds(1360 + (i * 90)),
-                BeginTime = TimeSpan.FromMilliseconds(760 + (i * 100)),
-                RepeatBehavior = RepeatBehavior.Forever,
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(pulseX, pulse);
-            Storyboard.SetTargetProperty(pulseX, "(Canvas.Left)");
-            _overlayAmbientStoryboard.Children.Add(pulseX);
-
-            var pulseY = new DoubleAnimation
-            {
-                From = a.Y - 1.5,
-                To = b.Y - 1.5,
-                Duration = TimeSpan.FromMilliseconds(1360 + (i * 90)),
-                BeginTime = TimeSpan.FromMilliseconds(760 + (i * 100)),
-                RepeatBehavior = RepeatBehavior.Forever,
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(pulseY, pulse);
-            Storyboard.SetTargetProperty(pulseY, "(Canvas.Top)");
-            _overlayAmbientStoryboard.Children.Add(pulseY);
-        }
-
-        root.Children.Add(canvas);
-    }
-
-    private Rectangle CreateOverlayMovingBand(double width, double height, double opacity, double rotation, double fromX, double toX, int durationMs, int beginMs)
-    {
-        var band = new Rectangle
-        {
-            Width = width,
-            Height = height,
-            RadiusX = height / 2,
-            RadiusY = height / 2,
-            Opacity = opacity,
-            Fill = new LinearGradientBrush
-            {
-                StartPoint = new Windows.Foundation.Point(0, 0.5),
-                EndPoint = new Windows.Foundation.Point(1, 0.5),
-                GradientStops =
-                {
-                    new GradientStop { Color = Color.FromArgb(0x00, 0x63, 0xC1, 0xFF), Offset = 0 },
-                    new GradientStop { Color = Color.FromArgb(0xFF, 0x63, 0xC1, 0xFF), Offset = 0.5 },
-                    new GradientStop { Color = Color.FromArgb(0x00, 0x63, 0xC1, 0xFF), Offset = 1 }
-                }
-            },
-            RenderTransform = new CompositeTransform { Rotation = rotation, TranslateX = fromX }
-        };
-
-        var move = new DoubleAnimation
-        {
-            From = fromX,
-            To = toX,
-            Duration = TimeSpan.FromMilliseconds(durationMs),
-            BeginTime = TimeSpan.FromMilliseconds(beginMs),
-            RepeatBehavior = RepeatBehavior.Forever,
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(move, band);
-        Storyboard.SetTargetProperty(move, "(UIElement.RenderTransform).(CompositeTransform.TranslateX)");
-        _overlayAmbientStoryboard.Children.Add(move);
-
-        return band;
-    }
+    private UIElement BuildOverlayContent() => WorkspaceControls.Lifecycle(true, _overlayText);
 
     private UIElement BuildUsbPage()
     {
@@ -1869,6 +1309,7 @@ internal sealed class GuestMainWindow : Window
         options.Children.Add(_usbAutoConnectCheckBox);
 
         _usbDisconnectOnExitCheckBox.IsEnabled = IsUsbFeatureUsable();
+        ToolTipService.SetToolTip(_usbDisconnectOnExitCheckBox, "Bei Windows-Abmeldung, Neustart und Herunterfahren werden die USB-Geräte immer getrennt.");
         _usbDisconnectOnExitCheckBox.Margin = new Thickness(0);
         _usbDisconnectOnExitCheckBox.VerticalAlignment = VerticalAlignment.Center;
         _usbDisconnectOnExitCheckBox.HorizontalAlignment = HorizontalAlignment.Left;
@@ -3418,32 +2859,9 @@ internal sealed class GuestMainWindow : Window
         }
     }
 
-    public async Task RefreshGuestVmNetworkFromExternalAsync()
+    public void UpdateGuestNetworkIfVisible(GuestVmNetworkOverviewResult overview)
     {
-        if (DispatcherQueue is { } queue && !queue.HasThreadAccess)
-        {
-            var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!queue.TryEnqueue(async () =>
-            {
-                try
-                {
-                    await RefreshGuestVmNetworkOverviewAsync();
-                    completion.TrySetResult(true);
-                }
-                catch (Exception ex)
-                {
-                    completion.TrySetException(ex);
-                }
-            }))
-            {
-                return;
-            }
-
-            await completion.Task;
-            return;
-        }
-
-        await RefreshGuestVmNetworkOverviewAsync();
+        if (_guestVmNetworkRefreshButton is not null) ApplyGuestVmNetworkOverviewToUi(overview);
     }
 
     public void ApplyGuestVmNetworkSwitchFromExternal(string adapterName, string switchName)
@@ -3507,8 +2925,11 @@ internal sealed class GuestMainWindow : Window
         var adapters = overview.Adapters ?? [];
         var switches = overview.Switches ?? [];
 
-        _guestVmNetworkAdapters = adapters;
-        _guestVmSwitches = switches;
+        if (overview.Success)
+        {
+            _guestVmNetworkAdapters = adapters;
+            _guestVmSwitches = switches;
+        }
 
         if (overview.Success)
         {
@@ -3520,7 +2941,7 @@ internal sealed class GuestMainWindow : Window
             var message = string.IsNullOrWhiteSpace(overview.Message)
                 ? "Netzwerkdaten konnten nicht geladen werden."
                 : overview.Message;
-            _guestVmNetworkStatusText.Text = $"VM: nicht auflösbar · {message}";
+            _guestVmNetworkStatusText.Text = _guestVmNetworkAdapters.Count > 0 ? $"Letzter Stand · {message}" : message;
         }
 
         UpdateGuestVmNetworkControlsState();
@@ -3760,27 +3181,7 @@ internal sealed class GuestMainWindow : Window
             _guestVmNetworkStatusText.Text = $"Adapter '{adapterName}' wurde auf '{switchName}' umgestellt{vmText} · aktualisiere im Hintergrund ...";
             AppendNotification($"[Info] Netzwerk-Switch erfolgreich geändert{vmText}.");
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _refreshAfterGuestVmNetworkSwitchAsync();
-                }
-                catch
-                {
-                }
-            });
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await RefreshGuestVmNetworkOverviewAsync(preferCachedUiState: true);
-                }
-                catch
-                {
-                }
-            });
+            await RefreshGuestVmNetworkOverviewAsync(preferCachedUiState: true);
         }
         catch (Exception ex)
         {

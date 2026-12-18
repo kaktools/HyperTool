@@ -21,7 +21,6 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Media;
-using System.Net.NetworkInformation;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -173,7 +172,6 @@ public sealed class MainWindow : Window
     private Button? _usbUnbindAllButton;
     private Button? _mountIsoButton;
     private Button? _unmountIsoButton;
-    private Button? _vmHostNetworkProfileActionButton;
     private readonly StackPanel _vmAdapterCardsPanel = new() { Spacing = 10 };
     private readonly Dictionary<string, TreeViewNode> _checkpointNodesById = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<TreeViewNode, HyperVCheckpointTreeItem> _checkpointItemsByNode = [];
@@ -197,10 +195,6 @@ public sealed class MainWindow : Window
     private TextBlock? _themeTransitionStatusText;
     private bool _isMainLayoutLoaded;
     private bool _isThemeRestartInProgress;
-    private DispatcherQueueTimer? _startupStatusTimer;
-    private TextBlock? _startupStatusText;
-    private int _startupStatusIndex;
-    private bool _isStartupStatusTransitionRunning;
     private Grid? _startupTransitionHost;
     private UIElement? _startupMainLayout;
     private UIElement? _startupSplash;
@@ -315,21 +309,19 @@ public sealed class MainWindow : Window
 
     private async Task ShowStartupSplashThenLoadMainLayoutAsync(UIElement startupSplash, UIElement mainLayout, Grid transitionHost)
     {
-        await Task.Delay(TimeSpan.FromMilliseconds(LifecycleVisuals.SplashMinVisibleMs));
+        await Task.Delay(TimeSpan.FromMilliseconds(620));
 
         if (_isMainLayoutLoaded)
         {
             return;
         }
 
-        _startupStatusTimer?.Stop();
-        _startupStatusTimer = null;
 
         var fadeOutSplash = new DoubleAnimation
         {
             From = 1.0,
             To = 0.0,
-            Duration = TimeSpan.FromMilliseconds(420),
+            Duration = TimeSpan.FromMilliseconds(180),
             EasingFunction = LifecycleVisuals.CreateEaseInOut(),
             EnableDependentAnimation = true
         };
@@ -340,7 +332,7 @@ public sealed class MainWindow : Window
         {
             From = 0.0,
             To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(420),
+            Duration = TimeSpan.FromMilliseconds(180),
             EasingFunction = LifecycleVisuals.CreateEaseOut(),
             EnableDependentAnimation = true
         };
@@ -352,7 +344,7 @@ public sealed class MainWindow : Window
         transition.Children.Add(fadeInMain);
         transition.Begin();
 
-        await Task.Delay(460);
+        await Task.Delay(205);
 
         transitionHost.Children.Remove(startupSplash);
         _isMainLayoutLoaded = true;
@@ -396,8 +388,6 @@ public sealed class MainWindow : Window
 
     public void ForceDismissStartupSplash()
     {
-        _startupStatusTimer?.Stop();
-        _startupStatusTimer = null;
 
         if (_isMainLayoutLoaded)
         {
@@ -480,110 +470,9 @@ public sealed class MainWindow : Window
 
     private Border BuildThemeTransitionOverlay()
     {
-        var overlayRoot = new Border
-        {
-            Visibility = Visibility.Collapsed,
-            Opacity = 0,
-            IsHitTestVisible = false,
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0xD6, 0x08, 0x11, 0x22))
-        };
-
-        var overlayGrid = new Grid
-        {
-            Background = LifecycleVisuals.CreateRootBackgroundBrush()
-        };
-
-        overlayGrid.Children.Add(new Rectangle
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            Fill = new SolidColorBrush(Windows.UI.Color.FromArgb(0x66, 0x03, 0x0A, 0x18))
-        });
-
-        overlayGrid.Children.Add(new TextBlock
-        {
-            Text = "Copyright: KaKTools",
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(20, 0, 0, 14),
-            FontSize = 12,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xC8, 0x9B, 0xB7, 0xD7))
-        });
-
-        overlayGrid.Children.Add(new TextBlock
-        {
-            Text = LifecycleVisuals.ResolveDisplayVersion(_viewModel.AppVersion),
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 20, 14),
-            FontSize = 12,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xC8, 0x9B, 0xB7, 0xD7))
-        });
-
-        var card = new Border
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Width = 420,
-            Padding = new Thickness(24, 22, 24, 18),
-            CornerRadius = new CornerRadius(20),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(LifecycleVisuals.CardBorder),
-            Background = LifecycleVisuals.CreateCardSurfaceBrush(),
-            Shadow = new ThemeShadow()
-        };
-
-        var stack = new StackPanel
-        {
-            Spacing = 10,
-            HorizontalAlignment = HorizontalAlignment.Stretch
-        };
-
-        stack.Children.Add(new Image
-        {
-            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/HyperTool.Icon.Transparent.png")),
-            Width = 54,
-            Height = 54,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Opacity = 0.95
-        });
-
-        stack.Children.Add(new TextBlock
-        {
-            Text = "HyperTool",
-            HorizontalAlignment = HorizontalAlignment.Center,
-            FontSize = 24,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(LifecycleVisuals.TextPrimary)
-        });
-
-        _themeTransitionStatusText = new TextBlock
-        {
-            Text = "Layout wird aktualisiert ...",
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center,
-            FontSize = 13,
-            Foreground = new SolidColorBrush(LifecycleVisuals.TextSecondary),
-            Opacity = 0.95
-        };
-        stack.Children.Add(_themeTransitionStatusText);
-
-        stack.Children.Add(new ProgressRing
-        {
-            Width = 30,
-            Height = 30,
-            IsActive = true,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x8D, 0xCF, 0xFF)),
-            Margin = new Thickness(0, 2, 0, 0)
-        });
-
-        card.Child = stack;
-        overlayGrid.Children.Add(card);
-        overlayRoot.Child = overlayGrid;
-
-        return overlayRoot;
+        _themeTransitionStatusText = new TextBlock();
+        return new Border { Visibility = Visibility.Collapsed, IsHitTestVisible = false, Opacity = 0,
+            Child = WorkspaceControls.Lifecycle(false, _themeTransitionStatusText) };
     }
 
     private async Task ShowThemeTransitionOverlayAsync(string statusText)
@@ -679,859 +568,8 @@ public sealed class MainWindow : Window
         await Task.Delay(240);
     }
 
-    private UIElement BuildStartupSplashContent()
-    {
-        var root = new Grid
-        {
-            Background = LifecycleVisuals.CreateRootBackgroundBrush()
-        };
-
-        var ambientStoryboard = new Storyboard { RepeatBehavior = RepeatBehavior.Forever };
-        var sequenceStoryboard = new Storyboard();
-
-        var focusLayerPrimary = new Ellipse
-        {
-            Width = 840,
-            Height = 840,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Fill = LifecycleVisuals.CreateCenterFocusBrush(LifecycleVisuals.BackgroundFocusPrimary)
-        };
-        root.Children.Add(focusLayerPrimary);
-
-        var focusLayerSecondary = new Ellipse
-        {
-            Width = 620,
-            Height = 620,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(90, -56, -90, 56),
-            Fill = LifecycleVisuals.CreateCenterFocusBrush(LifecycleVisuals.BackgroundFocusSecondary),
-            Opacity = 0.74
-        };
-        root.Children.Add(focusLayerSecondary);
-
-        var focusLayerTertiary = new Ellipse
-        {
-            Width = 460,
-            Height = 460,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(-96, 74, 96, -74),
-            Fill = LifecycleVisuals.CreateCenterFocusBrush(LifecycleVisuals.BackgroundFocusTertiary),
-            Opacity = 0.48
-        };
-        root.Children.Add(focusLayerTertiary);
-
-        var overlay = new Canvas { IsHitTestVisible = false };
-        var lightBand1 = CreateSplashLightBand(700, 48, 0.08, -14, -900, 1280, 5600, 0, ambientStoryboard);
-        var lightBand2 = CreateSplashLightBand(560, 36, 0.06, -11, -850, 1240, 6400, 920, ambientStoryboard);
-        var lightBand3 = CreateSplashLightBand(500, 30, 0.05, -9, -810, 1200, 7000, 1840, ambientStoryboard);
-        Canvas.SetTop(lightBand1, 120);
-        Canvas.SetTop(lightBand2, 302);
-        Canvas.SetTop(lightBand3, 530);
-        overlay.Children.Add(lightBand1);
-        overlay.Children.Add(lightBand2);
-        overlay.Children.Add(lightBand3);
-        root.Children.Add(overlay);
-
-        BuildSplashNetworkLayer(root, ambientStoryboard, sequenceStoryboard);
-
-        var vignette = new Rectangle
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            Fill = LifecycleVisuals.CreateVignetteBrush(0x66)
-        };
-        root.Children.Add(vignette);
-
-        var splashVersionText = new TextBlock
-        {
-            Text = LifecycleVisuals.ResolveDisplayVersion(_viewModel.AppVersion),
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, 20, 14),
-            FontSize = 12,
-            Opacity = 0.72,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xC8, 0x9B, 0xB7, 0xD7))
-        };
-        root.Children.Add(splashVersionText);
-
-        var splashCopyrightText = new TextBlock
-        {
-            Text = "Copyright: KaKTools",
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(20, 0, 0, 14),
-            FontSize = 12,
-            Opacity = 0.72,
-            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xC8, 0x9B, 0xB7, 0xD7))
-        };
-        root.Children.Add(splashCopyrightText);
-
-        var card = new Border
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Width = 540,
-            Padding = new Thickness(30, 28, 30, 24),
-            CornerRadius = new CornerRadius(24),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(LifecycleVisuals.CardBorder),
-            Background = LifecycleVisuals.CreateCardSurfaceBrush(),
-            Shadow = new ThemeShadow(),
-            Opacity = 0
-        };
-
-        var innerFrame = new Border
-        {
-            CornerRadius = new CornerRadius(18),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(LifecycleVisuals.CardInnerOutline),
-            Padding = new Thickness(20, 20, 20, 16),
-            Background = LifecycleVisuals.CreateCardInnerBrush()
-        };
-
-        var stack = new StackPanel { Spacing = 12, HorizontalAlignment = HorizontalAlignment.Stretch };
-        var iconHost = new Grid { Width = 142, Height = 142, HorizontalAlignment = HorizontalAlignment.Center };
-
-        var outerHalo = new Ellipse
-        {
-            Width = 138,
-            Height = 138,
-            Fill = new RadialGradientBrush
-            {
-                Center = new Windows.Foundation.Point(0.5, 0.5),
-                GradientOrigin = new Windows.Foundation.Point(0.5, 0.5),
-                RadiusX = 0.5,
-                RadiusY = 0.5,
-                GradientStops =
-                {
-                    new GradientStop { Color = Windows.UI.Color.FromArgb(0x22, 0x74, 0xC6, 0xFF), Offset = 0.0 },
-                    new GradientStop { Color = Windows.UI.Color.FromArgb(0x00, 0x74, 0xC6, 0xFF), Offset = 1.0 }
-                }
-            },
-            Opacity = 0.34
-        };
-        iconHost.Children.Add(outerHalo);
-
-        var ringWave = new Ellipse
-        {
-            Width = 132,
-            Height = 132,
-            StrokeThickness = 1.3,
-            Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb(0x96, 0x8E, 0xD7, 0xFF)),
-            Opacity = 0.0,
-            RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
-            RenderTransform = new ScaleTransform { ScaleX = 0.92, ScaleY = 0.92 }
-        };
-        iconHost.Children.Add(ringWave);
-
-        var halo = new Ellipse
-        {
-            Width = 124,
-            Height = 124,
-            StrokeThickness = 1.2,
-            Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb(0x92, 0x75, 0xC9, 0xFF)),
-            Opacity = 0.34,
-            RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
-            RenderTransform = new ScaleTransform { ScaleX = 1.0, ScaleY = 1.0 }
-        };
-        iconHost.Children.Add(halo);
-
-        var innerRing = new Ellipse
-        {
-            Width = 100,
-            Height = 100,
-            StrokeThickness = 1.0,
-            Stroke = new SolidColorBrush(Windows.UI.Color.FromArgb(0x78, 0x8A, 0xD2, 0xFF)),
-            Opacity = 0.40,
-            RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
-            RenderTransform = new ScaleTransform { ScaleX = 1.0, ScaleY = 1.0 }
-        };
-        iconHost.Children.Add(innerRing);
-
-        var glow = new Border
-        {
-            Width = 110,
-            Height = 110,
-            CornerRadius = new CornerRadius(55),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0x72, 0x68, 0xCE, 0xFF)),
-            Opacity = 0.18
-        };
-        iconHost.Children.Add(glow);
-
-        var coreGlow = new Border
-        {
-            Width = 88,
-            Height = 88,
-            CornerRadius = new CornerRadius(44),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0x68, 0x6B, 0xCF, 0xFF)),
-            Opacity = 0.28
-        };
-        iconHost.Children.Add(coreGlow);
-
-        var logoPlate = new Border
-        {
-            Width = 84,
-            Height = 84,
-            CornerRadius = new CornerRadius(42),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(0x68, 0x99, 0xC7, 0xF3)),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0x24, 0x9D, 0xC8, 0xF6))
-        };
-        iconHost.Children.Add(logoPlate);
-
-        var icon = new Image
-        {
-            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/HyperTool.Icon.Transparent.png")),
-            Width = 74,
-            Height = 74,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Opacity = 0.0,
-            RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
-            RenderTransform = new ScaleTransform { ScaleX = 0.92, ScaleY = 0.92 }
-        };
-        iconHost.Children.Add(icon);
-
-        stack.Children.Add(iconHost);
-        stack.Children.Add(new TextBlock
-        {
-            Text = "HyperTool",
-            FontSize = 34,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Foreground = new SolidColorBrush(LifecycleVisuals.TextPrimary)
-        });
-
-        _startupStatusText = new TextBlock
-        {
-            Text = LifecycleVisuals.StartupStatusMessages[0],
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Foreground = new SolidColorBrush(LifecycleVisuals.TextSecondary),
-            Margin = new Thickness(0, 6, 0, 2),
-            FontSize = 13,
-            Opacity = 0.94
-        };
-        stack.Children.Add(_startupStatusText);
-
-        var progressHost = new Border
-        {
-            Height = 10,
-            CornerRadius = new CornerRadius(5),
-            Margin = new Thickness(4, 6, 4, 2),
-            Background = new SolidColorBrush(LifecycleVisuals.ProgressTrack),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(LifecycleVisuals.ProgressTrackEdge)
-        };
-
-        var progressLayer = new Grid();
-        var progressFill = new Rectangle
-        {
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            RadiusX = 5,
-            RadiusY = 5,
-            Fill = LifecycleVisuals.CreateProgressBrush(),
-            RenderTransformOrigin = new Windows.Foundation.Point(0, 0.5),
-            RenderTransform = new ScaleTransform { ScaleX = 0.1, ScaleY = 1.0 }
-        };
-        var progressShimmer = new Rectangle
-        {
-            HorizontalAlignment = HorizontalAlignment.Left,
-            Width = 84,
-            RadiusX = 5,
-            RadiusY = 5,
-            Opacity = 0.24,
-            Fill = new LinearGradientBrush
-            {
-                StartPoint = new Windows.Foundation.Point(0, 0.5),
-                EndPoint = new Windows.Foundation.Point(1, 0.5),
-                GradientStops =
-                {
-                    new GradientStop { Color = Windows.UI.Color.FromArgb(0x00, 0xDF, 0xF4, 0xFF), Offset = 0 },
-                    new GradientStop { Color = Windows.UI.Color.FromArgb(0xCC, 0xDF, 0xF4, 0xFF), Offset = 0.5 },
-                    new GradientStop { Color = Windows.UI.Color.FromArgb(0x00, 0xDF, 0xF4, 0xFF), Offset = 1 }
-                }
-            },
-            RenderTransform = new TranslateTransform { X = -112 }
-        };
-
-        progressLayer.Children.Add(progressFill);
-        progressLayer.Children.Add(progressShimmer);
-        progressHost.Child = progressLayer;
-        stack.Children.Add(progressHost);
-
-        innerFrame.Child = stack;
-        card.Child = innerFrame;
-
-        root.Children.Add(card);
-
-        RunStartupSplashAnimation(glow, coreGlow, outerHalo, halo, innerRing, ringWave, icon, card, progressFill, progressShimmer, ambientStoryboard, sequenceStoryboard);
-
-        _startupStatusIndex = 0;
-        _isStartupStatusTransitionRunning = false;
-        _startupStatusTimer = DispatcherQueue.CreateTimer();
-        _startupStatusTimer.Interval = TimeSpan.FromMilliseconds(LifecycleVisuals.SplashStatusCycleMs);
-        _startupStatusTimer.Tick += async (_, _) =>
-        {
-            if (_startupStatusText is null || _isStartupStatusTransitionRunning)
-            {
-                return;
-            }
-
-            _isStartupStatusTransitionRunning = true;
-            _startupStatusIndex = (_startupStatusIndex + 1) % LifecycleVisuals.StartupStatusMessages.Length;
-            await AnimateStartupStatusChangeAsync(LifecycleVisuals.StartupStatusMessages[_startupStatusIndex]);
-            _isStartupStatusTransitionRunning = false;
-        };
-        _startupStatusTimer.Start();
-
-        return root;
-    }
-
-    private void BuildSplashNetworkLayer(Grid root, Storyboard ambientStoryboard, Storyboard sequenceStoryboard)
-    {
-        var canvas = new Canvas { IsHitTestVisible = false };
-
-        var nodes = new[]
-        {
-            new SplashNodeSpec(new Windows.Foundation.Point(176, 250), 10.2, "Host", true),
-            new SplashNodeSpec(new Windows.Foundation.Point(298, 290), 8.6, "Mgmt", false),
-            new SplashNodeSpec(new Windows.Foundation.Point(426, 324), 8.8, "Hyper-V", true),
-            new SplashNodeSpec(new Windows.Foundation.Point(582, 300), 8.4, null, false),
-            new SplashNodeSpec(new Windows.Foundation.Point(742, 278), 9.6, "VM", true),
-            new SplashNodeSpec(new Windows.Foundation.Point(872, 316), 8.6, "Client", false),
-            new SplashNodeSpec(new Windows.Foundation.Point(980, 352), 8.4, "Target", false),
-            new SplashNodeSpec(new Windows.Foundation.Point(352, 388), 7.4, null, false),
-            new SplashNodeSpec(new Windows.Foundation.Point(792, 392), 7.4, null, false)
-        };
-
-        var links = new (int From, int To)[]
-        {
-            (0,1), (1,2), (2,3), (3,4), (4,5), (5,6), (2,7), (7,3), (4,8), (8,5)
-        };
-
-        foreach (var nodeSpec in nodes)
-        {
-            var node = new Ellipse
-            {
-                Width = nodeSpec.Size,
-                Height = nodeSpec.Size,
-                Fill = new SolidColorBrush(nodeSpec.IsPrimary
-                    ? Windows.UI.Color.FromArgb(0xE4, 0x69, 0xC2, 0xFF)
-                    : LifecycleVisuals.NodeColor),
-                Stroke = new SolidColorBrush(LifecycleVisuals.NodeStroke),
-                StrokeThickness = nodeSpec.IsPrimary ? 1.0 : 0.9,
-                Opacity = nodeSpec.IsPrimary ? 0.76 : 0.58
-            };
-            Canvas.SetLeft(node, nodeSpec.Point.X - (nodeSpec.Size / 2));
-            Canvas.SetTop(node, nodeSpec.Point.Y - (nodeSpec.Size / 2));
-            canvas.Children.Add(node);
-
-            if (!string.IsNullOrWhiteSpace(nodeSpec.Label))
-            {
-                var label = new TextBlock
-                {
-                    Text = nodeSpec.Label,
-                    FontSize = 11,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    Opacity = 0.68,
-                    Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(0xD0, 0xA8, 0xC7, 0xE8))
-                };
-                Canvas.SetLeft(label, nodeSpec.Point.X - 24);
-                Canvas.SetTop(label, nodeSpec.Point.Y + 14);
-                canvas.Children.Add(label);
-            }
-
-            var nodePulse = new DoubleAnimation
-            {
-                From = nodeSpec.IsPrimary ? 0.48 : 0.34,
-                To = nodeSpec.IsPrimary ? 0.82 : 0.62,
-                Duration = TimeSpan.FromMilliseconds(nodeSpec.IsPrimary ? 1900 : 2300),
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(nodePulse, node);
-            Storyboard.SetTargetProperty(nodePulse, "Opacity");
-            ambientStoryboard.Children.Add(nodePulse);
-        }
-
-        for (var i = 0; i < links.Length; i++)
-        {
-            var (from, to) = links[i];
-            var a = nodes[from].Point;
-            var b = nodes[to].Point;
-
-            var line = new Line
-            {
-                X1 = a.X,
-                Y1 = a.Y,
-                X2 = b.X,
-                Y2 = b.Y,
-                StrokeThickness = 0.8,
-                Stroke = new SolidColorBrush(LifecycleVisuals.LineColor),
-                Opacity = 0.0
-            };
-            canvas.Children.Add(line);
-
-            var appear = new DoubleAnimation
-            {
-                From = 0.0,
-                To = 0.48,
-                Duration = TimeSpan.FromMilliseconds(LifecycleVisuals.SplashPhaseNetworkInMs),
-                BeginTime = TimeSpan.FromMilliseconds(560 + (i * 150)),
-                FillBehavior = FillBehavior.HoldEnd,
-                EasingFunction = LifecycleVisuals.CreateEaseOut(),
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(appear, line);
-            Storyboard.SetTargetProperty(appear, "Opacity");
-            sequenceStoryboard.Children.Add(appear);
-
-            var pulse = new Ellipse
-            {
-                Width = 3.2,
-                Height = 3.2,
-                Fill = new SolidColorBrush(LifecycleVisuals.PulseColor),
-                Opacity = 0.0
-            };
-            Canvas.SetLeft(pulse, a.X - 1.6);
-            Canvas.SetTop(pulse, a.Y - 1.6);
-            canvas.Children.Add(pulse);
-
-            var pulseFade = new DoubleAnimation
-            {
-                From = 0.0,
-                To = 0.62,
-                Duration = TimeSpan.FromMilliseconds(260),
-                BeginTime = TimeSpan.FromMilliseconds(LifecycleVisuals.SplashPhasePulseStartMs + (i * 130)),
-                FillBehavior = FillBehavior.HoldEnd,
-                EasingFunction = LifecycleVisuals.CreateEaseOut(),
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(pulseFade, pulse);
-            Storyboard.SetTargetProperty(pulseFade, "Opacity");
-            sequenceStoryboard.Children.Add(pulseFade);
-
-            var moveX = new DoubleAnimation
-            {
-                From = a.X - 1.6,
-                To = b.X - 1.6,
-                Duration = TimeSpan.FromMilliseconds(2300 + (i * 150)),
-                BeginTime = TimeSpan.FromMilliseconds(LifecycleVisuals.SplashPhasePulseStartMs + 180 + (i * 120)),
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(moveX, pulse);
-            Storyboard.SetTargetProperty(moveX, "(Canvas.Left)");
-            ambientStoryboard.Children.Add(moveX);
-
-            var moveY = new DoubleAnimation
-            {
-                From = a.Y - 1.6,
-                To = b.Y - 1.6,
-                Duration = TimeSpan.FromMilliseconds(2300 + (i * 150)),
-                BeginTime = TimeSpan.FromMilliseconds(LifecycleVisuals.SplashPhasePulseStartMs + 180 + (i * 120)),
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(moveY, pulse);
-            Storyboard.SetTargetProperty(moveY, "(Canvas.Top)");
-            ambientStoryboard.Children.Add(moveY);
-        }
-
-        for (var i = 0; i < 4; i++)
-        {
-            var particle = new Ellipse
-            {
-                Width = i % 2 == 0 ? 2.4 : 2.0,
-                Height = i % 2 == 0 ? 2.4 : 2.0,
-                Fill = new SolidColorBrush(LifecycleVisuals.ParticleColor),
-                Opacity = 0.14,
-                RenderTransform = new TranslateTransform()
-            };
-
-            Canvas.SetLeft(particle, 248 + (i * 190));
-            Canvas.SetTop(particle, 184 + ((i % 2) * 162));
-            canvas.Children.Add(particle);
-
-            var driftX = new DoubleAnimation
-            {
-                From = -3,
-                To = 4,
-                Duration = TimeSpan.FromMilliseconds(4200 + (i * 320)),
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(driftX, particle);
-            Storyboard.SetTargetProperty(driftX, "(UIElement.RenderTransform).(TranslateTransform.X)");
-            ambientStoryboard.Children.Add(driftX);
-
-            var driftY = new DoubleAnimation
-            {
-                From = -2,
-                To = 3,
-                Duration = TimeSpan.FromMilliseconds(5200 + (i * 420)),
-                AutoReverse = true,
-                RepeatBehavior = RepeatBehavior.Forever,
-                EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-                EnableDependentAnimation = true
-            };
-            Storyboard.SetTarget(driftY, particle);
-            Storyboard.SetTargetProperty(driftY, "(UIElement.RenderTransform).(TranslateTransform.Y)");
-            ambientStoryboard.Children.Add(driftY);
-        }
-
-        root.Children.Add(canvas);
-    }
-
-    private readonly record struct SplashNodeSpec(Windows.Foundation.Point Point, double Size, string? Label, bool IsPrimary);
-
-    private static Rectangle CreateSplashLightBand(
-        double width,
-        double height,
-        double opacity,
-        double rotation,
-        double fromX,
-        double toX,
-        int durationMs,
-        int beginMs,
-        Storyboard storyboard)
-    {
-        var band = new Rectangle
-        {
-            Width = width,
-            Height = height,
-            RadiusX = height / 2,
-            RadiusY = height / 2,
-            Opacity = opacity,
-            Fill = new LinearGradientBrush
-            {
-                StartPoint = new Windows.Foundation.Point(0, 0.5),
-                EndPoint = new Windows.Foundation.Point(1, 0.5),
-                GradientStops =
-                {
-                    new GradientStop { Color = Windows.UI.Color.FromArgb(0x00, 0x60, 0xBA, 0xF8), Offset = 0 },
-                    new GradientStop { Color = Windows.UI.Color.FromArgb(0xE6, 0x60, 0xBA, 0xF8), Offset = 0.5 },
-                    new GradientStop { Color = Windows.UI.Color.FromArgb(0x00, 0x60, 0xBA, 0xF8), Offset = 1 }
-                }
-            },
-            RenderTransform = new CompositeTransform { Rotation = rotation, TranslateX = fromX }
-        };
-
-        var move = new DoubleAnimation
-        {
-            From = fromX,
-            To = toX,
-            Duration = TimeSpan.FromMilliseconds(durationMs),
-            BeginTime = TimeSpan.FromMilliseconds(beginMs),
-            RepeatBehavior = RepeatBehavior.Forever,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(move, band);
-        Storyboard.SetTargetProperty(move, "(UIElement.RenderTransform).(CompositeTransform.TranslateX)");
-        storyboard.Children.Add(move);
-
-        return band;
-    }
-
-    private static void RunStartupSplashAnimation(
-        Border glow,
-        Border coreGlow,
-        Ellipse outerHalo,
-        Ellipse halo,
-        Ellipse innerRing,
-        Ellipse ringWave,
-        Image icon,
-        Border card,
-        Rectangle progressFill,
-        Rectangle progressShimmer,
-        Storyboard ambientStoryboard,
-        Storyboard sequenceStoryboard)
-    {
-        var cardIntroOpacity = new DoubleAnimation
-        {
-            From = 0.0,
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(LifecycleVisuals.SplashPhaseCardInMs),
-            BeginTime = TimeSpan.FromMilliseconds(80),
-            FillBehavior = FillBehavior.HoldEnd,
-            EasingFunction = LifecycleVisuals.CreateEaseOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(cardIntroOpacity, card);
-        Storyboard.SetTargetProperty(cardIntroOpacity, "Opacity");
-        sequenceStoryboard.Children.Add(cardIntroOpacity);
-
-        var iconFadeIn = new DoubleAnimation
-        {
-            From = 0.0,
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(620),
-            BeginTime = TimeSpan.FromMilliseconds(240),
-            FillBehavior = FillBehavior.HoldEnd,
-            EasingFunction = LifecycleVisuals.CreateEaseOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(iconFadeIn, icon);
-        Storyboard.SetTargetProperty(iconFadeIn, "Opacity");
-        sequenceStoryboard.Children.Add(iconFadeIn);
-
-        var iconScaleInX = new DoubleAnimation
-        {
-            From = 0.92,
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(620),
-            BeginTime = TimeSpan.FromMilliseconds(240),
-            FillBehavior = FillBehavior.HoldEnd,
-            EasingFunction = LifecycleVisuals.CreateEaseOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(iconScaleInX, icon);
-        Storyboard.SetTargetProperty(iconScaleInX, "(UIElement.RenderTransform).(ScaleTransform.ScaleX)");
-        sequenceStoryboard.Children.Add(iconScaleInX);
-
-        var iconScaleInY = new DoubleAnimation
-        {
-            From = 0.92,
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(620),
-            BeginTime = TimeSpan.FromMilliseconds(240),
-            FillBehavior = FillBehavior.HoldEnd,
-            EasingFunction = LifecycleVisuals.CreateEaseOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(iconScaleInY, icon);
-        Storyboard.SetTargetProperty(iconScaleInY, "(UIElement.RenderTransform).(ScaleTransform.ScaleY)");
-        sequenceStoryboard.Children.Add(iconScaleInY);
-
-        var haloScaleX = new DoubleAnimation
-        {
-            From = 1.0,
-            To = 1.06,
-            Duration = TimeSpan.FromMilliseconds(1720),
-            AutoReverse = true,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(haloScaleX, halo);
-        Storyboard.SetTargetProperty(haloScaleX, "(UIElement.RenderTransform).(ScaleTransform.ScaleX)");
-        ambientStoryboard.Children.Add(haloScaleX);
-
-        var haloScaleY = new DoubleAnimation
-        {
-            From = 1.0,
-            To = 1.06,
-            Duration = TimeSpan.FromMilliseconds(1720),
-            AutoReverse = true,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(haloScaleY, halo);
-        Storyboard.SetTargetProperty(haloScaleY, "(UIElement.RenderTransform).(ScaleTransform.ScaleY)");
-        ambientStoryboard.Children.Add(haloScaleY);
-
-        var haloFade = new DoubleAnimation
-        {
-            From = 0.24,
-            To = 0.54,
-            Duration = TimeSpan.FromMilliseconds(1720),
-            AutoReverse = true,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(haloFade, halo);
-        Storyboard.SetTargetProperty(haloFade, "Opacity");
-        ambientStoryboard.Children.Add(haloFade);
-
-        var outerHaloFade = new DoubleAnimation
-        {
-            From = 0.16,
-            To = 0.42,
-            Duration = TimeSpan.FromMilliseconds(2400),
-            AutoReverse = true,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(outerHaloFade, outerHalo);
-        Storyboard.SetTargetProperty(outerHaloFade, "Opacity");
-        ambientStoryboard.Children.Add(outerHaloFade);
-
-        var innerRingFade = new DoubleAnimation
-        {
-            From = 0.24,
-            To = 0.58,
-            Duration = TimeSpan.FromMilliseconds(1500),
-            AutoReverse = true,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(innerRingFade, innerRing);
-        Storyboard.SetTargetProperty(innerRingFade, "Opacity");
-        ambientStoryboard.Children.Add(innerRingFade);
-
-        var ringWaveOpacity = new DoubleAnimation
-        {
-            From = 0.0,
-            To = 0.72,
-            Duration = TimeSpan.FromMilliseconds(300),
-            BeginTime = TimeSpan.FromMilliseconds(620),
-            AutoReverse = true,
-            FillBehavior = FillBehavior.Stop,
-            EasingFunction = LifecycleVisuals.CreateEaseOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(ringWaveOpacity, ringWave);
-        Storyboard.SetTargetProperty(ringWaveOpacity, "Opacity");
-        sequenceStoryboard.Children.Add(ringWaveOpacity);
-
-        var ringWaveScaleX = new DoubleAnimation
-        {
-            From = 0.92,
-            To = 1.14,
-            Duration = TimeSpan.FromMilliseconds(620),
-            BeginTime = TimeSpan.FromMilliseconds(620),
-            FillBehavior = FillBehavior.Stop,
-            EasingFunction = LifecycleVisuals.CreateEaseOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(ringWaveScaleX, ringWave);
-        Storyboard.SetTargetProperty(ringWaveScaleX, "(UIElement.RenderTransform).(ScaleTransform.ScaleX)");
-        sequenceStoryboard.Children.Add(ringWaveScaleX);
-
-        var ringWaveScaleY = new DoubleAnimation
-        {
-            From = 0.92,
-            To = 1.14,
-            Duration = TimeSpan.FromMilliseconds(620),
-            BeginTime = TimeSpan.FromMilliseconds(620),
-            FillBehavior = FillBehavior.Stop,
-            EasingFunction = LifecycleVisuals.CreateEaseOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(ringWaveScaleY, ringWave);
-        Storyboard.SetTargetProperty(ringWaveScaleY, "(UIElement.RenderTransform).(ScaleTransform.ScaleY)");
-        sequenceStoryboard.Children.Add(ringWaveScaleY);
-
-        var glowPulse = new DoubleAnimation
-        {
-            From = 0.14,
-            To = 0.30,
-            Duration = TimeSpan.FromMilliseconds(1620),
-            AutoReverse = true,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(glowPulse, glow);
-        Storyboard.SetTargetProperty(glowPulse, "Opacity");
-        ambientStoryboard.Children.Add(glowPulse);
-
-        var coreGlowPulse = new DoubleAnimation
-        {
-            From = 0.18,
-            To = 0.42,
-            Duration = TimeSpan.FromMilliseconds(1440),
-            AutoReverse = true,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(coreGlowPulse, coreGlow);
-        Storyboard.SetTargetProperty(coreGlowPulse, "Opacity");
-        ambientStoryboard.Children.Add(coreGlowPulse);
-
-        var cardPulse = new DoubleAnimation
-        {
-            From = 0.96,
-            To = 1.0,
-            Duration = TimeSpan.FromMilliseconds(2200),
-            AutoReverse = true,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(cardPulse, card);
-        Storyboard.SetTargetProperty(cardPulse, "Opacity");
-        ambientStoryboard.Children.Add(cardPulse);
-
-        var progressSweep = new DoubleAnimationUsingKeyFrames
-        {
-            BeginTime = TimeSpan.FromMilliseconds(980),
-            FillBehavior = FillBehavior.HoldEnd
-        };
-        progressSweep.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.Zero), Value = 0.10, EasingFunction = LifecycleVisuals.CreateEaseOut() });
-        progressSweep.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(820)), Value = 0.46, EasingFunction = LifecycleVisuals.CreateEaseInOut() });
-        progressSweep.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(1560)), Value = 0.74, EasingFunction = LifecycleVisuals.CreateEaseInOut() });
-        progressSweep.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(2180)), Value = 0.90, EasingFunction = LifecycleVisuals.CreateEaseOut() });
-        progressSweep.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(2840)), Value = 0.97, EasingFunction = LifecycleVisuals.CreateEaseOut() });
-        Storyboard.SetTarget(progressSweep, progressFill);
-        Storyboard.SetTargetProperty(progressSweep, "(UIElement.RenderTransform).(ScaleTransform.ScaleX)");
-        ambientStoryboard.Children.Add(progressSweep);
-
-        var shimmerMove = new DoubleAnimation
-        {
-            From = -112,
-            To = 386,
-            Duration = TimeSpan.FromMilliseconds(2080),
-            BeginTime = TimeSpan.FromMilliseconds(1080),
-            RepeatBehavior = RepeatBehavior.Forever,
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-        Storyboard.SetTarget(shimmerMove, progressShimmer);
-        Storyboard.SetTargetProperty(shimmerMove, "(UIElement.RenderTransform).(TranslateTransform.X)");
-        ambientStoryboard.Children.Add(shimmerMove);
-
-        sequenceStoryboard.Begin();
-        ambientStoryboard.Begin();
-    }
-
-    private async Task AnimateStartupStatusChangeAsync(string nextText)
-    {
-        if (_startupStatusText is null)
-        {
-            return;
-        }
-
-        var fadeOut = new DoubleAnimation
-        {
-            From = _startupStatusText.Opacity,
-            To = 0.22,
-            Duration = TimeSpan.FromMilliseconds(170),
-            EasingFunction = LifecycleVisuals.CreateEaseInOut(),
-            EnableDependentAnimation = true
-        };
-
-        var fadeOutStoryboard = new Storyboard();
-        Storyboard.SetTarget(fadeOut, _startupStatusText);
-        Storyboard.SetTargetProperty(fadeOut, "Opacity");
-        fadeOutStoryboard.Children.Add(fadeOut);
-        fadeOutStoryboard.Begin();
-
-        await Task.Delay(180);
-        _startupStatusText.Text = nextText;
-
-        var fadeIn = new DoubleAnimation
-        {
-            From = 0.22,
-            To = 0.94,
-            Duration = TimeSpan.FromMilliseconds(220),
-            EasingFunction = LifecycleVisuals.CreateEaseOut(),
-            EnableDependentAnimation = true
-        };
-
-        var fadeInStoryboard = new Storyboard();
-        Storyboard.SetTarget(fadeIn, _startupStatusText);
-        Storyboard.SetTargetProperty(fadeIn, "Opacity");
-        fadeInStoryboard.Children.Add(fadeIn);
-        fadeInStoryboard.Begin();
-    }
+    private UIElement BuildStartupSplashContent() =>
+        WorkspaceControls.Lifecycle(false, new TextBlock { Text = "Host wird gestartet …" });
 
     private void TryApplyInitialWindowSize()
     {
@@ -1631,21 +669,7 @@ public sealed class MainWindow : Window
             Width = 28,
             Height = 28
         });
-        titleRow.Children.Add(new TextBlock
-        {
-            Text = "HyperTool",
-            FontSize = 21,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
-        });
-        titleRow.Children.Add(new Border
-        {
-            Background = Application.Current.Resources["AccentSoftBrush"] as Brush,
-            CornerRadius = new CornerRadius(5), Padding = new Thickness(8, 3, 8, 3),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock { Text = "HOST   /   V3", FontSize = 11,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Foreground = Application.Current.Resources["AccentStrongBrush"] as Brush }
-        });
+        titleRow.Children.Add(WorkspaceControls.Wordmark(false));
         titleStack.Children.Add(titleRow);
         _fleetSummary.Foreground = Application.Current.Resources["TextMutedBrush"] as Brush;
         titleStack.Children.Add(_fleetSummary);
@@ -2123,27 +1147,7 @@ public sealed class MainWindow : Window
         hostProfileStatusStack.Children.Add(_hostNetworkProfileStatusText);
         footerRightStack.Children.Add(hostProfileStatusStack);
 
-        var vmProfileChangeStack = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 6,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        _vmHostNetworkProfileActionButton = new Button
-        {
-            Content = "Auf Öffentlich umstellen",
-            CornerRadius = new CornerRadius(8),
-            BorderThickness = new Thickness(1),
-            BorderBrush = Application.Current.Resources["PanelBorderBrush"] as Brush,
-            Background = Application.Current.Resources["SurfaceSoftBrush"] as Brush,
-            MinWidth = 160,
-            HorizontalAlignment = HorizontalAlignment.Left
-        };
-        _vmHostNetworkProfileActionButton.Click += async (_, _) => await ApplyVmFooterHostNetworkProfileAsync();
-        vmProfileChangeStack.Children.Add(_vmHostNetworkProfileActionButton);
-        footerRightStack.Children.Add(vmProfileChangeStack);
-
-        var hostButtonBottom = CreateIconButton("🌐", "Hostnetzwerk", onClick: async (_, _) => await OpenHostNetworkWindowAsync(), compact: true);
+        var hostButtonBottom = CreateIconButton("🌐", "Hostnetzwerk & Profile", onClick: async (_, _) => await OpenHostNetworkWindowAsync(), compact: true);
         footerRightStack.Children.Add(hostButtonBottom);
 
         Grid.SetColumn(footerRightStack, 1);
@@ -2954,9 +1958,10 @@ public sealed class MainWindow : Window
         quickTogglesGrid.Children.Add(restoreNumLockCheck);
 
         var openVmConnectWithSessionEditCheck = CreateCheckBox(
-            "Enhanced Sessios Modus",
+            "VMConnect-Optionen beim Öffnen anzeigen",
             () => _viewModel.UiOpenVmConnectWithSessionEdit,
             value => _viewModel.UiOpenVmConnectWithSessionEdit = value);
+        ToolTipService.SetToolTip(openVmConnectWithSessionEditCheck, "Öffnet den VMConnect-Dialog mit /edit. Den Sitzungsmodus wählen Sie in der VMConnect-Symbolleiste.");
         openVmConnectWithSessionEditCheck.Margin = new Thickness(0);
         Grid.SetColumn(openVmConnectWithSessionEditCheck, 0);
         Grid.SetRow(openVmConnectWithSessionEditCheck, 3);
@@ -3011,6 +2016,31 @@ public sealed class MainWindow : Window
         Grid.SetColumn(useRecommendedHostNameButton, 2);
         hostRow.Children.Add(useRecommendedHostNameButton);
         systemStack.Children.Add(hostRow);
+        var policy = new Button { Content = "Erweiterte Sitzung · lokale Hyper-V-Richtlinie …" };
+        policy.Click += async (_, _) =>
+        {
+            policy.IsEnabled = false;
+            try
+            {
+                var allowed = await _viewModel.GetEnhancedSessionPolicyAsync();
+                var dialog = new ContentDialog
+                {
+                    XamlRoot = policy.XamlRoot, Title = allowed ? "Erweiterte Sitzungen erlaubt" : "Nur einfache Sitzungen erlaubt",
+                    Content = $"Diese Richtlinie gilt für alle VMs auf {Environment.MachineName}. "
+                        + "Den aktuellen Modus einer einzelnen Verbindung erkennen und wechseln Sie in der VMConnect-Symbolleiste. "
+                        + "Die einfache Sitzung verwendet kein RDP. Zwischenablage, Audio und Laufwerksumleitung können entfallen. "
+                        + "Nach einer Änderung die Konsole neu verbinden.",
+                    PrimaryButtonText = allowed ? "Nur einfache Sitzungen" : "Erweiterte zulassen",
+                    CloseButtonText = "Schließen", DefaultButton = ContentDialogButton.Close
+                };
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+                await _viewModel.SetEnhancedSessionPolicyAsync(!allowed);
+                _viewModel.PublishNotification(allowed ? "Nur einfache Sitzungen zugelassen." : "Erweiterte Sitzungen zugelassen.", "Success");
+            }
+            catch (Exception ex) { _viewModel.PublishNotification(ex.Message, "Warning"); }
+            finally { policy.IsEnabled = true; }
+        };
+        systemStack.Children.Add(policy);
 
         systemSection.Child = systemStack;
         root.Children.Add(systemSection);
@@ -3056,24 +2086,7 @@ public sealed class MainWindow : Window
         return node;
     }
 
-    private static string ResolveRecommendedVmConnectHostName()
-    {
-        var machineName = Environment.MachineName.Trim();
-
-        try
-        {
-            var domainName = IPGlobalProperties.GetIPGlobalProperties().DomainName?.Trim() ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(domainName))
-            {
-                return $"{machineName}.{domainName}";
-            }
-        }
-        catch
-        {
-        }
-
-        return machineName;
-    }
+    private static string ResolveRecommendedVmConnectHostName() => "localhost";
 
     private static DataTemplate CreateCheckpointTreeItemTemplate()
     {
@@ -3439,6 +2452,7 @@ public sealed class MainWindow : Window
         actionRow.Children.Add(_usbAutoShareCheckBox);
 
         _usbUnshareOnExitCheckBox.Content = "Beim Beenden Share aufheben";
+        ToolTipService.SetToolTip(_usbUnshareOnExitCheckBox, "Beim Schließen der App kann HyperTool mit Administratorrechten Freigaben entfernen. Beim Windows-Shutdown bleiben dauerhafte Freigaben erhalten.");
         _usbUnshareOnExitCheckBox.Margin = new Thickness(6, 0, 0, 0);
         _usbUnshareOnExitCheckBox.VerticalAlignment = VerticalAlignment.Center;
         _usbUnshareOnExitCheckBox.HorizontalAlignment = HorizontalAlignment.Left;
@@ -4853,73 +3867,13 @@ public sealed class MainWindow : Window
     {
         var category = _viewModel.HostNetworkProfileCategory;
 
-        switch (category)
+        _hostNetworkProfileStatusDot.Fill = category switch
         {
-            case "Public":
-                _hostNetworkProfileStatusDot.Fill = new SolidColorBrush(Color.FromArgb(0xFF, 0xE8, 0x4A, 0x5F));
-                _hostNetworkProfileStatusText.Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0xE8, 0x4A, 0x5F));
-                break;
-
-            case "Private":
-            case "DomainAuthenticated":
-                _hostNetworkProfileStatusDot.Fill = new SolidColorBrush(Color.FromArgb(0xFF, 0x32, 0xD7, 0x4B));
-                _hostNetworkProfileStatusText.Foreground = new SolidColorBrush(Color.FromArgb(0xFF, 0xD9, 0xF6, 0xE8));
-                break;
-
-            default:
-                _hostNetworkProfileStatusDot.Fill = new SolidColorBrush(Color.FromArgb(0xFF, 0xF6, 0xC3, 0x44));
-                _hostNetworkProfileStatusText.Foreground = Application.Current.Resources["TextMutedBrush"] as Brush
-                    ?? new SolidColorBrush(Color.FromArgb(0xFF, 0xA6, 0xB9, 0xD8));
-                break;
-        }
-
-        if (_vmHostNetworkProfileActionButton is not null)
-        {
-            _vmHostNetworkProfileActionButton.Content = category switch
-            {
-                "Public" => "Auf Privat umstellen",
-                "Private" => "Auf Öffentlich umstellen",
-                "DomainAuthenticated" => "Domäne (gesperrt)",
-                _ => "Netzprofil setzen"
-            };
-
-            _vmHostNetworkProfileActionButton.IsEnabled = !_viewModel.IsBusy
-                && !string.Equals(category, "DomainAuthenticated", StringComparison.OrdinalIgnoreCase)
-                && (string.Equals(category, "Public", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(category, "Private", StringComparison.OrdinalIgnoreCase));
-        }
-    }
-
-    private async Task ApplyVmFooterHostNetworkProfileAsync()
-    {
-        if (_vmHostNetworkProfileActionButton is null)
-        {
-            return;
-        }
-
-        var currentCategory = _viewModel.HostNetworkProfileCategory;
-        if (string.Equals(currentCategory, "DomainAuthenticated", StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        var targetCategory = string.Equals(currentCategory, "Public", StringComparison.OrdinalIgnoreCase)
-            ? "Private"
-            : "Public";
-
-        var changed = await _viewModel.SetHostNetworkProfileCategoryAsync(adapterName: null, category: targetCategory);
-        if (changed && _hostNetworkWindow is not null)
-        {
-            try
-            {
-                await _hostNetworkWindow.ReloadAsync();
-            }
-            catch
-            {
-            }
-        }
-
-        UpdateHostNetworkProfileStatusUi();
+            "Private" or "DomainAuthenticated" => Application.Current.Resources["AccentStrongBrush"] as Brush,
+            "Mixed" => new SolidColorBrush(Color.FromArgb(255, 246, 195, 68)),
+            _ => Application.Current.Resources["TextMutedBrush"] as Brush
+        };
+        _hostNetworkProfileStatusText.Foreground = Application.Current.Resources["TextMutedBrush"] as Brush;
     }
 
     private Button CreateVmChip(VmDefinition vm)
@@ -6557,22 +5511,16 @@ public sealed class MainWindow : Window
         if (_hostNetworkWindow is not null)
         {
             _hostNetworkWindow.Activate();
-            return;
-        }
-
-        var adapters = await _viewModel.GetHostNetworkAdaptersWithUplinkAsync();
-        if (adapters.Count == 0)
-        {
+            await _hostNetworkWindow.ReloadAsync();
             return;
         }
 
         _hostNetworkWindow = new HostNetworkWindow(
-            adapters,
-            _viewModel.UiTheme,
-            (adapterName, category) => _viewModel.SetHostNetworkProfileCategoryAsync(adapterName, category),
-            () => _viewModel.GetHostNetworkAdaptersWithUplinkAsync());
+            [], _viewModel.UiTheme, _viewModel.SetHostNetworkProfileCategoryAsync,
+            () => _viewModel.GetHostNetworkAdaptersWithUplinkAsync(forceRefresh: true));
         _hostNetworkWindow.Closed += (_, _) => _hostNetworkWindow = null;
         _hostNetworkWindow.Activate();
+        await _hostNetworkWindow.ReloadAsync();
     }
 
     public void CloseAuxiliaryWindows()
@@ -7328,6 +6276,7 @@ public sealed class MainWindow : Window
 
         try
         {
+            WindowsSessionEnd.CheckCommandStart();
             using var process = Process.Start(psi);
             if (process is null)
             {

@@ -12,13 +12,57 @@ internal static class WorkspaceControls
 {
     private static Brush Brush(string key) => (Brush)Application.Current.Resources[key];
 
+    internal static StackPanel Wordmark(bool guest, bool splash = false)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = splash ? 10 : 6,
+            HorizontalAlignment = HorizontalAlignment.Center };
+        var version = Views.LifecycleVisuals.ResolveDisplayVersion();
+        var accent = new SolidColorBrush(guest ? Windows.UI.Color.FromArgb(255, 139, 192, 255)
+                                               : Windows.UI.Color.FromArgb(255, 88, 229, 207));
+        var product = new TextBlock { Text = "HyperTool", FontSize = splash ? 32 : 21,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+        if (splash) product.Foreground = new SolidColorBrush(Microsoft.UI.Colors.White);
+        row.Children.Add(product);
+        row.Children.Add(new TextBlock { Text = guest ? "Guest" : "Host", FontSize = product.FontSize,
+            Foreground = splash ? accent : Brush("AccentStrongBrush") });
+        row.Children.Add(new TextBlock { Text = version, FontSize = splash ? 13 : 11,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(3, splash ? 9 : 5, 0, 0),
+            Foreground = splash ? new SolidColorBrush(Views.LifecycleVisuals.TextSecondary) : Brush("TextMutedBrush") });
+        return row;
+    }
+
+    internal static Grid Lifecycle(bool guest, TextBlock status)
+    {
+        var accent = guest ? Windows.UI.Color.FromArgb(255, 139, 192, 255) : Windows.UI.Color.FromArgb(255, 88, 229, 207);
+        var backdrop = new LinearGradientBrush { StartPoint = new(0, 0), EndPoint = new(1, 1) };
+        backdrop.GradientStops.Add(new GradientStop { Offset = 0, Color = guest
+            ? Windows.UI.Color.FromArgb(255, 28, 54, 91) : Windows.UI.Color.FromArgb(255, 14, 58, 65) });
+        backdrop.GradientStops.Add(new GradientStop { Offset = 0.62, Color = Windows.UI.Color.FromArgb(255, 13, 23, 39) });
+        backdrop.GradientStops.Add(new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(255, 19, 34, 54) });
+        var root = new Grid { Background = backdrop };
+        var panel = new StackPanel { Spacing = 16, HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center, Width = 340 };
+        var icon = guest ? "HyperTool.Guest.Icon.Transparent.png" : "HyperTool.Icon.Transparent.png";
+        panel.Children.Add(new Image { Width = 92, Height = 92,
+            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/" + icon)) });
+        panel.Children.Add(Wordmark(guest, splash: true));
+        panel.Children.Add(new ProgressBar { Height = 4, Width = 268, IsIndeterminate = true,
+            Foreground = new SolidColorBrush(accent), Background = new SolidColorBrush(Windows.UI.Color.FromArgb(36, 255, 255, 255)) });
+        status.TextAlignment = TextAlignment.Center;
+        status.TextWrapping = TextWrapping.Wrap;
+        status.Foreground = new SolidColorBrush(Views.LifecycleVisuals.TextSecondary);
+        panel.Children.Add(status);
+        root.Children.Add(panel);
+        return root;
+    }
+
     internal static AutoSuggestBox Search(Grid header, Func<IEnumerable<SearchTarget>> source, Action<string> notify)
     {
         var box = new AutoSuggestBox
         {
             PlaceholderText = "Schnellsuche    Strg + K",
             QueryIcon = new FontIcon { Glyph = "\uE721" },
-            Width = 292, MaxSuggestionListHeight = 340,
+            Width = 204, FontSize = 12, MaxSuggestionListHeight = 240,
             VerticalAlignment = VerticalAlignment.Center,
             UpdateTextOnSelect = false
         };
@@ -28,6 +72,12 @@ internal static class WorkspaceControls
         void Populate()
         {
             matches.Clear();
+            if (string.IsNullOrWhiteSpace(box.Text))
+            {
+                box.ItemsSource = null;
+                box.IsSuggestionListOpen = false;
+                return;
+            }
             foreach (var target in SearchTarget.Find(source(), box.Text).Take(40))
             {
                 var title = target.Title;
@@ -42,7 +92,6 @@ internal static class WorkspaceControls
         {
             if (e.Reason == AutoSuggestionBoxTextChangeReason.UserInput) Populate();
         };
-        box.GotFocus += (_, _) => Populate();
         box.QuerySubmitted += async (_, e) =>
         {
             var match = e.ChosenSuggestion is string chosen
@@ -50,6 +99,8 @@ internal static class WorkspaceControls
                 : matches.Values.FirstOrDefault();
             if (match is null) return;
             box.Text = "";
+            matches.Clear();
+            box.ItemsSource = null;
             box.IsSuggestionListOpen = false;
             try { await match.Open(); }
             catch (Exception ex) { notify($"Suche fehlgeschlagen. {ex.Message}"); }
@@ -63,7 +114,7 @@ internal static class WorkspaceControls
             e.Handled = true;
         };
         header.KeyboardAccelerators.Add(shortcut);
-        header.SizeChanged += (_, e) => box.Width = Math.Clamp(e.NewSize.Width - 510, 156, 360);
+        header.SizeChanged += (_, e) => box.Width = Math.Clamp(e.NewSize.Width - 510, 142, 212);
         return box;
     }
 

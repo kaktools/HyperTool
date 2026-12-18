@@ -25,18 +25,20 @@ public sealed class HostNetworkWindow : Window
   }
 
     private IReadOnlyList<HostNetworkAdapterInfo> _adapters;
-  private readonly Func<string?, string, Task<bool>> _setProfileCategoryAsync;
+  private readonly Func<HostNetworkAdapterInfo, string, Task<bool>> _setProfileCategoryAsync;
   private readonly Func<Task<IReadOnlyList<HostNetworkAdapterInfo>>> _reloadAdaptersAsync;
   private readonly List<Control> _profileEditControls = [];
   private StackPanel? _adapterListStack;
   private TextBlock? _adapterCountText;
   private bool _profileUpdateInProgress;
+  private bool _loading;
+  private readonly Button _refresh = new() { Content = "Aktualisieren", HorizontalAlignment = HorizontalAlignment.Left };
   private readonly bool _isDarkMode;
 
   public HostNetworkWindow(
       IReadOnlyList<HostNetworkAdapterInfo> adapters,
       string uiTheme,
-      Func<string?, string, Task<bool>>? setProfileCategoryAsync = null,
+      Func<HostNetworkAdapterInfo, string, Task<bool>>? setProfileCategoryAsync = null,
       Func<Task<IReadOnlyList<HostNetworkAdapterInfo>>>? reloadAdaptersAsync = null)
     {
         _adapters = NormalizeAdapters(adapters);
@@ -44,7 +46,7 @@ public sealed class HostNetworkWindow : Window
         _reloadAdaptersAsync = reloadAdaptersAsync ?? (() => Task.FromResult(_adapters));
         _isDarkMode = string.Equals(uiTheme, "Dark", StringComparison.OrdinalIgnoreCase);
 
-        Title = "Host Network";
+        Title = "Hostnetzwerk und Netzprofile";
         DwmWindowHelper.ApplyRoundedCorners(this);
         DwmWindowHelper.ResizeForCurrentDpi(this, 1060, 640);
         TryApplyWindowIcon();
@@ -73,7 +75,7 @@ public sealed class HostNetworkWindow : Window
 
         var headCard = CreateCard(14);
         var head = new StackPanel { Spacing = 2 };
-        head.Children.Add(new TextBlock { Text = "Host Network", FontSize = 22, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        head.Children.Add(new TextBlock { Text = "Hostnetzwerk und Netzprofile", FontSize = 22, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         head.Children.Add(new TextBlock { Text = "Übersicht aller Host-Adapter inklusive IP, Gateway und DNS.", Opacity = 0.82 });
         _adapterCountText = new TextBlock { Text = $"{_adapters.Count} Adapter gefunden", Opacity = 0.82 };
         head.Children.Add(_adapterCountText);
@@ -102,6 +104,9 @@ public sealed class HostNetworkWindow : Window
             Background = Application.Current.Resources["SurfaceSoftBrush"] as Brush
         };
         close.Click += (_, _) => Close();
+        _refresh.Click += async (_, _) => await ReloadAsync();
+        Grid.SetRow(_refresh, 2);
+        root.Children.Add(_refresh);
         Grid.SetRow(close, 2);
         root.Children.Add(close);
 
@@ -261,19 +266,33 @@ public sealed class HostNetworkWindow : Window
         }
 
         var targetCategory = category == "Public" ? "Private" : "Public";
-        var changed = await ApplyNetworkProfileChangeAsync(adapter.AdapterName, targetCategory);
+        if (targetCategory == "Private")
+        {
+          var dialog = new ContentDialog
+          {
+            XamlRoot = actionButton.XamlRoot,
+            Title = "Diesem Netzwerk vertrauen?",
+            Content = $"„{adapter.NetworkProfileName}“ über {adapter.AdapterName} wird als privat eingestuft. Windows kann damit die Geräteerkennung und Freigaben zulassen. Nur für vertraute Netzwerke verwenden.",
+            PrimaryButtonText = "Auf Privat umstellen", CloseButtonText = "Abbrechen",
+            DefaultButton = ContentDialogButton.Close
+          };
+          if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+        var changed = await ApplyNetworkProfileChangeAsync(adapter, targetCategory);
         if (!changed)
         {
           actionButton.IsEnabled = true;
         }
       };
 
-      _profileEditControls.Add(actionButton);
+      if (actionButton.IsEnabled) _profileEditControls.Add(actionButton);
+      row.Children.Add(new TextBlock { Text = adapter.NetworkProfileName, MaxWidth = 250,
+          TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
       row.Children.Add(actionButton);
       return row;
     }
 
-    private async Task<bool> ApplyNetworkProfileChangeAsync(string? adapterName, string category)
+    private async Task<bool> ApplyNetworkProfileChangeAsync(HostNetworkAdapterInfo adapter, string category)
     {
       if (_profileUpdateInProgress)
       {
@@ -283,13 +302,18 @@ public sealed class HostNetworkWindow : Window
       var changed = false;
       _profileUpdateInProgress = true;
       SetProfileEditorsEnabled(false);
+      if (_adapterCountText is not null) _adapterCountText.Text = $"Windows prüft das Netzprofil von {adapter.AdapterName} …";
       try
       {
-        changed = await _setProfileCategoryAsync(adapterName, category);
+        changed = await _setProfileCategoryAsync(adapter, category);
         if (changed)
         {
-          await ReloadAsync();
+          await ReloadAsync(afterChange: true);
         }
+      }
+      catch (Exception ex)
+      {
+        if (_adapterCountText is not null) _adapterCountText.Text = ex.Message;
       }
       finally
       {
@@ -323,6 +347,7 @@ public sealed class HostNetworkWindow : Window
 
     private void SetProfileEditorsEnabled(bool enabled)
     {
+      _refresh.IsEnabled = enabled;
       foreach (var control in _profileEditControls)
       {
         control.IsEnabled = enabled;
@@ -334,11 +359,26 @@ public sealed class HostNetworkWindow : Window
           .Where(adapter => adapter is not null)
           .ToList();
 
-    public async Task ReloadAsync()
+    public async Task ReloadAsync(bool afterChange = false)
     {
-      var reloaded = await _reloadAdaptersAsync();
-      _adapters = NormalizeAdapters(reloaded);
-      RebuildAdapterCards();
+      if (_loading || (_profileUpdateInProgress && !afterChange)) return;
+      _loading = true;
+      SetProfileEditorsEnabled(false);
+      if (_adapterCountText is not null) _adapterCountText.Text = "Netzwerkkarten und Profile werden geladen …";
+      try
+      {
+        _adapters = NormalizeAdapters(await _reloadAdaptersAsync());
+        RebuildAdapterCards();
+      }
+      catch (Exception ex)
+      {
+        if (_adapterCountText is not null) _adapterCountText.Text = $"Aktualisierung fehlgeschlagen. {ex.Message}";
+      }
+      finally
+      {
+        _loading = false;
+        SetProfileEditorsEnabled(!_profileUpdateInProgress);
+      }
     }
 
     private Border CreateHighlightBadge(string label, Symbol icon, AdapterChipKind kind)

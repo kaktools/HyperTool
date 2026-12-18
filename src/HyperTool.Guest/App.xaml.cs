@@ -26,10 +26,7 @@ namespace HyperTool.Guest;
 
 public sealed partial class App : Application
 {
-    private const string CurrentGuestWhatsNewNoticeVersion = "v3.0.1";
-    private const int GuestSessionEndingCleanupTimeoutSeconds = 22;
-    private const int GuestSessionEndingDisconnectPipelineTimeoutSeconds = 12;
-    private const int GuestSessionEndingDisconnectDrainSeconds = 6;
+    private const string CurrentGuestWhatsNewNoticeVersion = "v3.0.3";
     private const int GuestUsbAutoRefreshFastSeconds = 20;
     private const int GuestUsbAutoRefreshSlowSeconds = 30;
     private const int GuestUsbAutoRefreshNoAutoConnectSeconds = 10;
@@ -100,17 +97,17 @@ public sealed partial class App : Application
     private GuestConfig? _config;
     private string _configPath = GuestConfigService.DefaultConfigPath;
 
-    private bool _isExitRequested;
+    private volatile bool _isExitRequested;
     private bool _isExitAnimationRunning;
     private bool _isThemeWindowReopenInProgress;
     private bool _isTrayFunctional;
     private bool _minimizeToTray = true;
-    private readonly object _sessionEndingHookSync = new();
-    private bool _sessionEndingHookRegistered;
-    private int _sessionEndingDisconnectStarted;
-    private int _usbShutdownDisconnectStarted;
-    private int _sessionEndingShutdownBlockActive;
-    private int _usbShutdownDisconnectDrainStarted;
+    private readonly object _releaseSync = new();
+    private readonly CancellationTokenSource _usbConnectLifetime = new();
+    private readonly CancellationTokenSource _releaseDeadline = new();
+    private Task? _releaseTask;
+    private Task? _cancelAttaches;
+    private int _sessionEndStarted;
     private bool _startupUsbCatalogLoadedFromHost;
     private int _startupAutoConnectKickoffStarted;
 
@@ -181,7 +178,7 @@ public sealed partial class App : Application
     private readonly Dictionary<string, DateTimeOffset> _usbAutoConnectBackoffUntilUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _usbAutoConnectCooldownAfterDisconnectUntilUtc = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _usbHeartbeatLastSentByBusId = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DateTimeOffset> _usbConnectionEventAckLastSentByKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _usbConnectionEventAckLastSentByKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _usbLastAttachSuccessUtcByBusId = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _usbConnectGateByBusId = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _usbDetachHintSuppressionUntilUtcByBusId = new(StringComparer.OrdinalIgnoreCase);
@@ -1502,6 +1499,7 @@ public sealed partial class App : Application
             {
                 try
                 {
+                    if (WindowsSessionEnd.IsPending) return;
                     using var process = Process.Start(new ProcessStartInfo
                     {
                         FileName = "powershell.exe",
@@ -1571,7 +1569,7 @@ public sealed partial class App : Application
             _currentUsbTransportUseHyperVSocket = true;
             GuestLogger.Initialize(_config.Logging, _config.Ui.DebugLoggingEnabled);
             TryRemoveLegacyUsbFirewallRules();
-            RegisterSessionEndingHook();
+            SystemEvents.SessionEnded += OnSessionEndedFallback;
             GuestLogger.Info("ui.startup", "HyperTool Guest UI gestartet.", new
             {
                 configPath = _configPath,
@@ -1607,7 +1605,6 @@ public sealed partial class App : Application
                 FetchHostSharedFoldersAsync,
                 FetchGuestVmNetworkOverviewAsync,
                 SwitchGuestVmNetworkAdapterWithCacheSyncAsync,
-                RefreshAfterGuestVmNetworkSwitchAsync,
                 _isUsbClientAvailable,
                 CreateGuestVmNetworkOverviewSnapshotForWindow());
             // Keep UI and app state in sync when a window is newly created and
@@ -1764,10 +1761,9 @@ public sealed partial class App : Application
                 $"Neue Version erkannt: {currentVersion}",
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
-                "Neu in HyperTool 3.0.1",
-                "• Auto-Connect berücksichtigt bereits freigegebene USB-Geräte und prüft nach Verbindungsabbrüchen erneut.",
-                "• Beim Umstecken bleibt das Hardwareprofil erhalten. Alte Profile mit reiner Bus-ID bitte einmal neu aktivieren.",
-                "• Strg + K findet Geräte, Freigaben und den Verbindungstest."
+                "Neu in HyperTool 3.0.3",
+                "• Bei Windows-Abmeldung und Herunterfahren trennt HyperTool die USB/IP-Ports vor dem Beenden.",
+                "• Die Einstellung zum Trennen beim Beenden gilt nur für das normale Schließen der App."
             });
 
             var dialog = new ContentDialog
@@ -2104,7 +2100,7 @@ public sealed partial class App : Application
             trayFunctional = _isTrayFunctional
         });
 
-        if (_isExitRequested || _isThemeWindowReopenInProgress)
+        if (_isExitRequested || _isThemeWindowReopenInProgress || WindowsSessionEnd.IsPending)
         {
             return;
         }
@@ -2133,6 +2129,11 @@ public sealed partial class App : Application
         {
             window.AppWindow.Closing -= OnMainWindowClosing;
             window.AppWindow.Closing += OnMainWindowClosing;
+            if (WindowsSessionEnd.Register(WinRT.Interop.WindowNative.GetWindowHandle(window),
+                "HyperTool Guest trennt USB-Geräte …", OnWindowsSessionEnd))
+                SystemEvents.SessionEnded -= OnSessionEndedFallback;
+            else
+                GuestLogger.Warn("shutdown.hook", "Windows-Fensterhook nicht verfügbar. Verwende SessionEnded.");
 
             GuestLogger.Debug("ui.window.closing_handler.registered", "MainWindow Closing-Handler registriert.", new
             {
@@ -2192,33 +2193,25 @@ public sealed partial class App : Application
             });
 
             var exitAnimationStopwatch = Stopwatch.StartNew();
-            const int inlineExitAnimationDurationMs = 2000;
+            const int inlineExitAnimationDurationMs = 520;
 
             _isExitRequested = true;
-            UnregisterSessionEndingHook();
+            DetachMainWindowClosingHandler(_mainWindow, "exit-close-main-window");
 
             _trayControlCenterWindow?.Close();
             _trayControlCenterWindow = null;
 
             StopBackgroundOperationsForExit();
 
-            // Run USB detach first to maximize successful host cleanup during OS shutdown.
-            await DisconnectAllAttachedUsbOnExitAsync();
-
-            if (_mainWindow is not null)
+            var detach = ReleaseGuestUsbAsync(windowsEnding: false);
+            if (showExitScreen && _mainWindow is not null)
             {
-                try
-                {
-                    await _mainWindow.PlayExitAnimationAsync();
-                }
-                catch
-                {
-                }
+                try { await _mainWindow.PlayExitAnimationAsync(); }
+                catch { /* Cleanup must complete even if the window has closed. */ }
             }
+            await detach;
 
-            _usbHyperVSocketProxy?.Dispose();
-            _usbHyperVSocketProxy = null;
-            _hyperVEventChannel.Dispose();
+            CloseUsbTransport();
 
             _winFspMountService.Dispose();
             _resourceMonitorAgent.Dispose();
@@ -2261,404 +2254,103 @@ public sealed partial class App : Application
         }
     }
 
-    private void RegisterSessionEndingHook()
+    private void OnSessionEndedFallback(object? sender, SessionEndedEventArgs e) => OnWindowsSessionEnd();
+
+    private void OnWindowsSessionEnd()
     {
-        lock (_sessionEndingHookSync)
-        {
-            if (_sessionEndingHookRegistered)
-            {
-                return;
-            }
-
-            try
-            {
-                SystemEvents.SessionEnding += OnSystemSessionEnding;
-                _sessionEndingHookRegistered = true;
-                GuestLogger.Debug("ui.session_ending_hook.registered", "Windows SessionEnding-Hook registriert.");
-            }
-            catch (Exception ex)
-            {
-                GuestLogger.Warn("ui.session_ending_hook.register_failed", ex.Message, new
-                {
-                    exceptionType = ex.GetType().FullName
-                });
-            }
-        }
-    }
-
-    private void UnregisterSessionEndingHook()
-    {
-        lock (_sessionEndingHookSync)
-        {
-            if (!_sessionEndingHookRegistered)
-            {
-                return;
-            }
-
-            try
-            {
-                SystemEvents.SessionEnding -= OnSystemSessionEnding;
-                GuestLogger.Debug("ui.session_ending_hook.unregistered", "Windows SessionEnding-Hook entfernt.");
-            }
-            catch
-            {
-            }
-
-            _sessionEndingHookRegistered = false;
-            DetachMainWindowClosingHandler(_mainWindow, "exit-close-main-window");
-        }
-    }
-
-    private void OnSystemSessionEnding(object sender, SessionEndingEventArgs e)
-    {
-        if (_isExitRequested)
-        {
-            return;
-        }
-
-        if (Interlocked.Exchange(ref _sessionEndingDisconnectStarted, 1) == 1)
-        {
-            return;
-        }
-
-        if (_config?.Usb?.DisconnectOnExit == false)
-        {
-            GuestLogger.Info("usb.session_ending_disconnect.forced", "USB-Disconnect beim SessionEnding wird trotz deaktivierter Exit-Option erzwungen.");
-        }
-
+        if (Interlocked.Exchange(ref _sessionEndStarted, 1) != 0) return;
         _isExitRequested = true;
-        StopBackgroundOperationsForExit();
-
-        GuestLogger.Info("ui.session_ending", "Windows-Session wird beendet. Starte letzten aggressiven USB-Disconnect-Versuch.", new
-        {
-            reason = e.Reason.ToString(),
-            disconnectOnExit = _config?.Usb?.DisconnectOnExit != false
-        });
-
-        var shutdownBlockEnabled = TryEnableShutdownBlockReason(
-            "HyperTool Guest trennt USB-Verbindungen vor dem Herunterfahren …");
-
         try
         {
-            var sessionEndingTask = Task.Run(TryDisconnectAllAttachedUsbOnSessionEndingAsync);
-            if (!sessionEndingTask.Wait(TimeSpan.FromSeconds(GuestSessionEndingCleanupTimeoutSeconds)))
+            _usbService.SetShutdownCleanupMode(true);
+            _cancelAttaches ??= _usbConnectLifetime.CancelAsync();
+            var release = ReleaseGuestUsbAsync(windowsEnding: true);
+            try { StopBackgroundOperationsForExit(); }
+            catch (Exception ex) { GuestLogger.Warn("shutdown.stop_background", ex.Message); }
+            // The window cannot return from WM_ENDSESSION until local cleanup has finished.
+            // Never require a continuation on the waiting UI thread.
+            if (!release.Wait(TimeSpan.FromMilliseconds(4400)))
             {
-                GuestLogger.Warn("usb.session_ending_disconnect.timeout", "USB-Disconnect beim SessionEnding hat das Zeitbudget erreicht.", new
-                {
-                    timeoutSeconds = GuestSessionEndingCleanupTimeoutSeconds
-                });
+                _ = _releaseDeadline.CancelAsync();
+                GuestLogger.Warn("usb.shutdown.timeout", "USB-Trennung vor Windows-Sitzungsende nicht bestätigt.");
             }
         }
-        catch (Exception ex)
-        {
-            GuestLogger.Warn("usb.session_ending_disconnect.failed", ex.Message, new
-            {
-                exceptionType = ex.GetType().FullName
-            });
-        }
+        catch (Exception ex) { GuestLogger.Warn("usb.shutdown.failed", ex.GetBaseException().Message); }
         finally
         {
-            if (shutdownBlockEnabled)
-            {
-                TryDisableShutdownBlockReason();
-            }
+            CloseUsbTransport();
         }
     }
 
-    private bool TryEnableShutdownBlockReason(string reason)
+    private int _transportClosed;
+
+    private void CloseUsbTransport()
     {
-        if (_mainWindow is null)
-        {
-            return false;
-        }
+        if (Interlocked.Exchange(ref _transportClosed, 1) != 0) return;
+        _usbHyperVSocketProxy?.Dispose();
+        _usbHyperVSocketProxy = null;
+        _hyperVEventChannel.Dispose();
+    }
 
-        if (Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 1) == 1)
+    private Task ReleaseGuestUsbAsync(bool windowsEnding)
+    {
+        lock (_releaseSync)
         {
-            return true;
+            if (!GuestUsbRelease.ShouldRelease(windowsEnding, _config?.Usb?.DisconnectOnExit != false))
+                return Task.CompletedTask;
+            if (windowsEnding) _releaseDeadline.CancelAfter(TimeSpan.FromSeconds(4));
+            if (_releaseTask is not null) return _releaseTask;
+            if (!windowsEnding) _releaseDeadline.CancelAfter(TimeSpan.FromSeconds(10));
+            return _releaseTask = Task.Run(() => ReleaseGuestPortsAsync(_releaseDeadline.Token));
         }
+    }
 
+    private async Task ReleaseGuestPortsAsync(CancellationToken token)
+    {
         try
         {
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_mainWindow);
-            if (hwnd == IntPtr.Zero)
+            if (_cancelAttaches is not null)
             {
-                Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-                return false;
-            }
-
-            var created = ShutdownBlockReasonCreate(hwnd, reason);
-            if (!created)
-            {
-                Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-                return false;
-            }
-
-            GuestLogger.Debug("ui.session_ending.shutdown_block.enabled", "Windows-Shutdown wurde temporär blockiert, um USB-Disconnect abzuschließen.", new
-            {
-                reason
-            });
-
-            return true;
-        }
-        catch
-        {
-            Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-            return false;
-        }
-    }
-
-    private void TryDisableShutdownBlockReason()
-    {
-        if (_mainWindow is null)
-        {
-            Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-            return;
-        }
-
-        try
-        {
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_mainWindow);
-            if (hwnd != IntPtr.Zero)
-            {
-                _ = ShutdownBlockReasonDestroy(hwnd);
-            }
-        }
-        catch
-        {
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-        }
-    }
-
-    private async Task TryDisconnectAllAttachedUsbOnSessionEndingAsync()
-    {
-        if (Interlocked.Exchange(ref _usbShutdownDisconnectStarted, 1) == 1)
-        {
-            GuestLogger.Debug("usb.session_ending_disconnect.skipped", "SessionEnding-USB-Disconnect wurde bereits von einem anderen Exit-Pfad gestartet.");
-            return;
-        }
-
-        var result = await RunUsbShutdownDisconnectPipelineAsync(
-            stage: "session-ending",
-            refreshBeforeScan: false,
-            timeout: TimeSpan.FromSeconds(GuestSessionEndingDisconnectPipelineTimeoutSeconds));
-
-        if (result.RequestedCount == 0)
-        {
-            GuestLogger.Debug("usb.session_ending_disconnect.skipped", "Kein lokales USB-Attach für SessionEnding-Disconnect gefunden.");
-            return;
-        }
-
-        GuestLogger.Info("usb.session_ending_disconnect.done", "SessionEnding-USB-Disconnect abgeschlossen.", new
-        {
-            requestedCount = result.RequestedCount,
-            disconnectedCount = result.DisconnectedCount,
-            failedCount = result.FailedCount,
-            expectedDisconnectCount = result.ExpectedDisconnectCount,
-            timedOut = result.TimedOut
-        });
-
-        if (result.ExpectedDisconnectCount > 0)
-        {
-            GuestLogger.Info(
-                "usb.session_ending_disconnect.expected",
-                "USB/IP client connection closed during shutdown. This is expected if the remote client was already terminated.",
-                new { count = result.ExpectedDisconnectCount });
-        }
-
-        await WaitForShutdownDisconnectDrainAsync(
-            stage: "session-ending",
-            requestedCount: result.RequestedCount,
-            disconnectedCount: result.DisconnectedCount,
-            timedOut: result.TimedOut,
-            maxWait: TimeSpan.FromSeconds(GuestSessionEndingDisconnectDrainSeconds),
-            enforceSingleRun: true);
-    }
-
-    private async Task<(int RequestedCount, int DisconnectedCount, int FailedCount, int ExpectedDisconnectCount, bool TimedOut)> RunUsbShutdownDisconnectPipelineAsync(
-        string stage,
-        bool refreshBeforeScan,
-        TimeSpan timeout)
-    {
-        if (_config?.Usb?.DisconnectOnExit == false)
-        {
-            return (0, 0, 0, 0, false);
-        }
-
-        _usbService.SetShutdownCleanupMode(true);
-
-        try
-        {
-            if (refreshBeforeScan && !_isExitRequested)
-            {
-                try
+                try { await _cancelAttaches.WaitAsync(TimeSpan.FromMilliseconds(250), token); }
+                catch (Exception ex) when (!token.IsCancellationRequested)
                 {
-                    await RefreshUsbDevicesAsync(reason: RefreshReason.Background, emitLogs: false, bypassRateLimit: true, forceHostIdentityRefresh: true, trigger: "usb-shutdown-pre-scan-refresh");
-                }
-                catch (Exception ex)
-                {
-                    GuestLogger.Warn("usb.exit_refresh.failed", ex.Message, new
-                    {
-                        stage,
-                        exceptionType = ex.GetType().FullName
-                    });
+                    GuestLogger.Debug("usb.shutdown.attach_cancel", ex.Message);
                 }
             }
+            var vmId = ResolveSourceVmIdForHostCommands();
+            var owned = _hostUsbAttachmentsByBusId
+                .Where(pair => IsHostUsbAttachmentOwnedByCurrentGuest(pair.Value, vmId, Environment.MachineName))
+                .Select(pair => pair.Key.Trim())
+                .Concat(_usbDevices.Where(IsGuestShutdownDetachCandidateDevice).Select(d => d.BusId.Trim()))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var proxyRunning = _usbHyperVSocketProxy?.IsRunning == true;
+            if (owned.Count == 0 && !_isUsbClientAvailable) return;
 
-            List<string> attachedBusIds;
-            if (_isExitRequested)
-            {
-                var sourceVmId = ResolveSourceVmIdForHostCommands();
-                var currentGuestName = (Environment.MachineName ?? string.Empty).Trim();
-                var scopedHostAttachmentBusIds = _hostUsbAttachmentsByBusId
-                    .Where(pair => pair.Value is not null
-                                   && IsHostUsbAttachmentOwnedByCurrentGuest(pair.Value, sourceVmId, currentGuestName))
-                    .Select(pair => pair.Key.Trim())
-                    .Where(busId => !string.IsNullOrWhiteSpace(busId))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+            var result = await GuestUsbRelease.RunAsync(owned, proxyRunning,
+                UsbIpdCliService.ReadGuestPortsAsync, UsbIpdCliService.DetachGuestPortAsync,
+                ex => GuestLogger.Warn("usb.shutdown.command", ex.Message), token);
 
-                try
-                {
-                    using var localScanCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    var localDevices = await GetLocalUsbDevicesWithTimeoutAsync(localScanCts.Token);
-                    attachedBusIds = localDevices
-                        .Where(IsGuestShutdownDetachCandidateDevice)
-                        .Select(device => device.BusId.Trim())
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-                }
-                catch
-                {
-                    attachedBusIds = _usbDevices
-                        .Where(IsGuestShutdownDetachCandidateDevice)
-                        .Select(device => device.BusId.Trim())
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-                }
-
-                attachedBusIds = attachedBusIds
-                    .Concat(scopedHostAttachmentBusIds)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-            }
+            if (!result.Verified || result.Remaining.Length > 0)
+                GuestLogger.Warn("usb.shutdown.incomplete", "USB-Trennung nicht vollständig bestätigt.", result);
             else
+                GuestLogger.Info("usb.shutdown.verified", "Lokale USB/IP-Ports geprüft und freigegeben.", result);
+
+            // A missing host must not hold up the next device or consume the entire shutdown budget.
+            using var acknowledgements = CancellationTokenSource.CreateLinkedTokenSource(token);
+            acknowledgements.CancelAfter(TimeSpan.FromMilliseconds(650));
+            foreach (var busId in result.Released)
             {
-                attachedBusIds = _usbDevices
-                    .Where(IsGuestShutdownDetachCandidateDevice)
-                    .Select(device => device.BusId.Trim())
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-            }
-
-            if (attachedBusIds.Count == 0)
-            {
-                return (0, 0, 0, 0, false);
-            }
-
-            var disconnectedCount = 0;
-            var failedCount = 0;
-            var expectedDisconnectCount = 0;
-            var failureSummaryByKey = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            var deadlineUtc = DateTimeOffset.UtcNow.Add(timeout);
-
-            static string buildFailureKey(Exception ex)
-            {
-                var message = (ex.Message ?? string.Empty).Trim();
-                if (message.Length > 160)
-                {
-                    message = message[..160];
-                }
-
-                return $"{ex.GetType().Name}|{message}";
-            }
-
-            foreach (var busId in attachedBusIds)
-            {
-                if (DateTimeOffset.UtcNow >= deadlineUtc)
-                {
-                    break;
-                }
-
+                if (acknowledgements.IsCancellationRequested) break;
                 try
                 {
-                    var detachResult = await DisconnectUsbAsync(busId, bypassHostFeaturePolicy: true);
-                    if (detachResult == 0)
-                    {
-                        disconnectedCount++;
-                        await WaitForShutdownDetachSettleAsync(busId);
-                    }
-                    else
-                    {
-                        failedCount++;
-                    }
+                    await TrySendUsbConnectionEventAckAsync(busId, "usb-disconnected", acknowledgements.Token)
+                        .WaitAsync(acknowledgements.Token);
                 }
-                catch (Exception ex)
-                {
-                    if (IsExpectedUsbDisconnectDuringShutdown(ex))
-                    {
-                        expectedDisconnectCount++;
-                        continue;
-                    }
-
-                    failedCount++;
-                    var failureKey = buildFailureKey(ex);
-                    if (!failureSummaryByKey.TryAdd(failureKey, 1))
-                    {
-                        failureSummaryByKey[failureKey]++;
-                    }
-                }
+                catch (OperationCanceledException) { break; }
             }
-
-            if (failureSummaryByKey.Count > 0)
-            {
-                foreach (var entry in failureSummaryByKey)
-                {
-                    GuestLogger.Warn("usb.shutdown_disconnect.failure_summary", "USB shutdown disconnect failure summary.", new
-                    {
-                        stage,
-                        failureKey = entry.Key,
-                        count = entry.Value
-                    });
-                }
-            }
-
-            if (disconnectedCount > 0)
-            {
-                try
-                {
-                    await Task.Delay(300);
-                }
-                catch
-                {
-                }
-            }
-
-            return (
-                RequestedCount: attachedBusIds.Count,
-                DisconnectedCount: disconnectedCount,
-                FailedCount: failedCount,
-                ExpectedDisconnectCount: expectedDisconnectCount,
-                TimedOut: DateTimeOffset.UtcNow >= deadlineUtc);
         }
-        finally
-        {
-            _usbService.SetShutdownCleanupMode(false);
-        }
-    }
-
-    private async Task WaitForShutdownDetachSettleAsync(string busId)
-    {
-        try
-        {
-            using var settleCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            _ = await ConfirmGuestLocalDetachAsync(busId, settleCts.Token);
-        }
-        catch
-        {
-        }
+        catch (OperationCanceledException) { GuestLogger.Warn("usb.shutdown.timeout", "Zeitlimit für die USB-Trennung erreicht."); }
+        catch (Exception ex) { GuestLogger.Warn("usb.shutdown.failed", ex.Message); }
     }
 
     private async Task RestartForThemeChangeAsync(string targetTheme)
@@ -2745,7 +2437,6 @@ public sealed partial class App : Application
                 FetchHostSharedFoldersAsync,
                 FetchGuestVmNetworkOverviewAsync,
                 SwitchGuestVmNetworkAdapterWithCacheSyncAsync,
-                RefreshAfterGuestVmNetworkSwitchAsync,
                 _isUsbClientAvailable,
                 CreateGuestVmNetworkOverviewSnapshotForWindow());
 
@@ -3360,9 +3051,8 @@ public sealed partial class App : Application
         try
         {
             var overview = await FetchGuestVmNetworkOverviewAsync();
-            ApplyTrayGuestVmNetworkState(overview, _traySelectedGuestVmNetworkAdapterName, persistCache: true);
-
-            _trayGuestVmNetworkStatusText = string.Empty;
+            _mainWindow?.UpdateGuestNetworkIfVisible(overview);
+            _trayGuestVmNetworkStatusText = overview.Success ? string.Empty : overview.Message;
         }
         catch (Exception ex)
         {
@@ -3414,30 +3104,13 @@ public sealed partial class App : Application
 
             _trayGuestVmNetworkStatusText = string.Empty;
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await RefreshAfterGuestVmNetworkSwitchAsync();
-                }
-                catch
-                {
-                }
-            });
-
-            if (_mainWindow is not null)
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await _mainWindow.RefreshGuestVmNetworkFromExternalAsync();
-                    }
-                    catch
-                    {
-                    }
-                });
-            }
+            var overview = await FetchGuestVmNetworkOverviewAsync();
+            _mainWindow?.UpdateGuestNetworkIfVisible(overview);
+            if (!overview.Success) _trayGuestVmNetworkStatusText = overview.Message;
+        }
+        catch (Exception ex)
+        {
+            _trayGuestVmNetworkStatusText = ex.Message;
         }
         finally
         {
@@ -3446,30 +3119,25 @@ public sealed partial class App : Application
         }
     }
 
+    private readonly GuestNetworkReads _networkReads = new();
+    private int _switchInProgress;
+
     private async Task<GuestVmNetworkSwitchCommandResult> SwitchGuestVmNetworkAdapterWithCacheSyncAsync(string adapterName, string switchName)
     {
-        var result = await SwitchGuestVmNetworkAdapterAsync(adapterName, switchName);
-        if (!result.Success)
+        if (Interlocked.Exchange(ref _switchInProgress, 1) != 0)
+            return new GuestVmNetworkSwitchCommandResult { ErrorCode = "busy", Message = "Ein Switchwechsel läuft bereits." };
+        try
         {
+            var result = await SwitchGuestVmNetworkAdapterAsync(adapterName, switchName);
+            _networkReads.Invalidate();
+            if (result.Success)
+            {
+                ApplyTrayGuestVmNetworkSwitchLocally(adapterName, switchName);
+                UpdateTrayControlCenterView();
+            }
             return result;
         }
-
-        ApplyTrayGuestVmNetworkSwitchLocally(adapterName, switchName);
-        UpdateTrayControlCenterView();
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await Task.Delay(180);
-                await RefreshGuestVmNetworkForTrayAsync(force: true);
-            }
-            catch
-            {
-            }
-        });
-
-        return result;
+        finally { Interlocked.Exchange(ref _switchInProgress, 0); }
     }
 
     private bool ShouldRefreshTrayGuestVmNetwork(bool force)
@@ -4824,6 +4492,7 @@ public sealed partial class App : Application
 
     private async Task<int> ConnectUsbAsync(string busId, UsbIpDeviceInfo? autoTarget = null)
     {
+        if (_isExitRequested || WindowsSessionEnd.IsPending) return 1;
         var useHyperVSocket = _config?.Usb?.UseHyperVSocket != false;
         if (useHyperVSocket && _config?.Usb?.HostFeatureEnabled == false)
         {
@@ -4857,7 +4526,8 @@ public sealed partial class App : Application
             busId,
             static _ => new SemaphoreSlim(1, 1));
 
-        using var connectGateWaitCts = new CancellationTokenSource(TimeSpan.FromSeconds(GuestUsbConnectGateWaitTimeoutSeconds));
+        using var connectGateWaitCts = CancellationTokenSource.CreateLinkedTokenSource(_usbConnectLifetime.Token);
+        connectGateWaitCts.CancelAfter(TimeSpan.FromSeconds(GuestUsbConnectGateWaitTimeoutSeconds));
         try
         {
             await connectGate.WaitAsync(connectGateWaitCts.Token);
@@ -4877,7 +4547,8 @@ public sealed partial class App : Application
         {
 
         var stopwatch = Stopwatch.StartNew();
-        using var connectTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(GuestUsbConnectOperationTimeoutSeconds));
+        using var connectTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_usbConnectLifetime.Token);
+        connectTimeoutCts.CancelAfter(TimeSpan.FromSeconds(GuestUsbConnectOperationTimeoutSeconds));
         var connectToken = connectTimeoutCts.Token;
         var hostResolution = ResolveUsbHostAddressDiagnostics();
         ApplyUsbTransportResolution(hostResolution);
@@ -6584,157 +6255,10 @@ public sealed partial class App : Application
         }
     }
 
-    private async Task DisconnectAllAttachedUsbOnExitAsync()
-    {
-        if (Interlocked.Exchange(ref _usbShutdownDisconnectStarted, 1) == 1)
-        {
-            GuestLogger.Debug("usb.exit_disconnect.skipped", "USB-Disconnect beim Beenden wurde bereits von einem anderen Exit-Pfad gestartet.");
-            return;
-        }
-
-        var sessionEndingActive = Interlocked.CompareExchange(ref _sessionEndingDisconnectStarted, 0, 0) == 1
-            || Environment.HasShutdownStarted;
-
-        if (_config?.Usb?.DisconnectOnExit == false && !sessionEndingActive)
-        {
-            GuestLogger.Info("usb.exit_disconnect.skipped", "USB-Disconnect beim Beenden per Einstellung deaktiviert.");
-            return;
-        }
-
-        if (_config?.Usb?.DisconnectOnExit == false && sessionEndingActive)
-        {
-            GuestLogger.Info("usb.exit_disconnect.forced", "USB-Disconnect beim Beenden wird während SessionEnding/Shutdown trotz deaktivierter Exit-Option erzwungen.");
-        }
-
-        var result = await RunUsbShutdownDisconnectPipelineAsync(
-            stage: "exit",
-            refreshBeforeScan: true,
-            timeout: TimeSpan.FromSeconds(20));
-
-        if (result.RequestedCount == 0)
-        {
-            return;
-        }
-
-        GuestLogger.Info("usb.exit_disconnect.begin", "Guest-App beendet, trenne verbundene USB-Geräte.", new
-        {
-            count = result.RequestedCount
-        });
-
-        GuestLogger.Info("usb.exit_disconnect.done", "USB-Disconnect beim Beenden abgeschlossen.", new
-        {
-            requestedCount = result.RequestedCount,
-            disconnectedCount = result.DisconnectedCount,
-            failedCount = result.FailedCount,
-            expectedDisconnectCount = result.ExpectedDisconnectCount,
-            timedOut = result.TimedOut
-        });
-
-        if (result.ExpectedDisconnectCount > 0)
-        {
-            GuestLogger.Info(
-                "usb.exit_disconnect.expected",
-                "USB/IP client connection closed during shutdown. This is expected if the remote client was already terminated.",
-                new { count = result.ExpectedDisconnectCount });
-        }
-
-        await WaitForShutdownDisconnectDrainAsync(
-            stage: "exit",
-            requestedCount: result.RequestedCount,
-            disconnectedCount: result.DisconnectedCount,
-            timedOut: result.TimedOut,
-            maxWait: TimeSpan.FromSeconds(5),
-            enforceSingleRun: true);
-    }
-
-    private async Task WaitForShutdownDisconnectDrainAsync(
-        string stage,
-        int requestedCount,
-        int disconnectedCount,
-        bool timedOut,
-        TimeSpan maxWait,
-        bool enforceSingleRun)
-    {
-        if (requestedCount <= 0)
-        {
-            return;
-        }
-
-        if (enforceSingleRun && Interlocked.Exchange(ref _usbShutdownDisconnectDrainStarted, 1) == 1)
-        {
-            return;
-        }
-
-        var waitStopwatch = Stopwatch.StartNew();
-
-        try
-        {
-            var deadlineUtc = DateTimeOffset.UtcNow.Add(maxWait);
-            var remainingAttachedBusIds = new List<string>();
-
-            while (DateTimeOffset.UtcNow < deadlineUtc)
-            {
-                remainingAttachedBusIds.Clear();
-
-                try
-                {
-                    using var scanCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                    var localDevices = await GetLocalUsbDevicesWithTimeoutAsync(scanCts.Token);
-                    remainingAttachedBusIds.AddRange(
-                        localDevices
-                            .Where(IsGuestShutdownDetachCandidateDevice)
-                            .Select(device => device.BusId.Trim())
-                            .Distinct(StringComparer.OrdinalIgnoreCase));
-                }
-                catch
-                {
-                    break;
-                }
-
-                if (remainingAttachedBusIds.Count == 0)
-                {
-                    break;
-                }
-
-                try
-                {
-                    await Task.Delay(350);
-                }
-                catch
-                {
-                    break;
-                }
-            }
-
-            // Give host-side detach handling a short final propagation window.
-            try
-            {
-                await Task.Delay(500);
-            }
-            catch
-            {
-            }
-
-            GuestLogger.Info("usb.shutdown_disconnect.drain", "USB-Disconnect-Drain vor Prozessende abgeschlossen.", new
-            {
-                stage,
-                requestedCount,
-                disconnectedCount,
-                timedOut,
-                waitMs = (int)waitStopwatch.ElapsedMilliseconds
-            });
-        }
-        finally
-        {
-            if (enforceSingleRun)
-            {
-                Interlocked.Exchange(ref _usbShutdownDisconnectDrainStarted, 0);
-            }
-        }
-    }
-
     private void StopBackgroundOperationsForExit()
     {
+        _usbService.SetShutdownCleanupMode(true);
+        _cancelAttaches ??= _usbConnectLifetime.CancelAsync();
         StopUsbDiagnosticsLoop();
         StopUsbAutoRefreshLoop();
         StopUsbChangeNotificationSubscriber();
@@ -9035,6 +8559,7 @@ public sealed partial class App : Application
 
     private void TrySelfHealUsbHyperVSocketProxy()
     {
+        if (_isExitRequested || WindowsSessionEnd.IsPending) return;
         if (_config?.Usb?.UseHyperVSocket != true)
         {
             return;
@@ -9307,12 +8832,12 @@ public sealed partial class App : Application
 
             foreach (var staleKey in staleKeys)
             {
-                _usbConnectionEventAckLastSentByKey.Remove(staleKey);
+                _usbConnectionEventAckLastSentByKey.TryRemove(staleKey, out _);
             }
         }
 
         Exception? lastError = null;
-        const int maxAttempts = 2;
+        var maxAttempts = forceSendDuringExit ? 1 : 2;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
             try
@@ -9649,6 +9174,7 @@ public sealed partial class App : Application
 
     private void UpdateUsbTransportBridge()
     {
+        if (_isExitRequested || WindowsSessionEnd.IsPending) return;
         var usbSettings = _config?.Usb;
         if (usbSettings is null)
         {
@@ -9828,15 +9354,26 @@ public sealed partial class App : Application
             };
         }
 
+        var overview = await _networkReads.ReadAsync(ReadGuestVmNetworkAsync);
+        if (overview.Success && !ReferenceEquals(overview, _trayGuestVmNetworkOverview))
+        {
+            ApplyTrayGuestVmNetworkState(overview, _traySelectedGuestVmNetworkAdapterName, persistCache: true);
+            UpdateTrayControlCenterView();
+        }
+        return overview;
+    }
+
+    private async Task<GuestVmNetworkOverviewResult> ReadGuestVmNetworkAsync()
+    {
         var client = new HyperVSocketHostIdentityGuestClient();
         Exception? lastError = null;
         var sourceVmId = ResolveSourceVmIdForHostCommands();
 
-        for (var attempt = 1; attempt <= 3; attempt++)
+        for (var attempt = 1; attempt <= 2; attempt++)
         {
             try
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(55));
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 var result = await client.FetchGuestVmNetworkOverviewAsync(
                     new GuestVmNetworkOverviewRequest
                     {
@@ -9850,7 +9387,7 @@ public sealed partial class App : Application
             catch (OperationCanceledException ex)
             {
                 lastError = ex;
-                if (attempt < 3)
+                if (attempt < 2)
                 {
                     await Task.Delay(TimeSpan.FromMilliseconds(260 * attempt));
                     continue;
@@ -9873,7 +9410,7 @@ public sealed partial class App : Application
             catch (Exception ex)
             {
                 lastError = ex;
-                if (attempt < 3)
+                if (attempt < 2)
                 {
                     await Task.Delay(TimeSpan.FromMilliseconds(220 * attempt));
                     continue;
@@ -9885,7 +9422,7 @@ public sealed partial class App : Application
         {
             guestComputerName = Environment.MachineName,
             exceptionType = lastError?.GetType().FullName,
-            attempts = 3
+            attempts = 2
         });
 
         return new GuestVmNetworkOverviewResult
@@ -9931,6 +9468,7 @@ public sealed partial class App : Application
         var client = new HyperVSocketHostIdentityGuestClient();
         try
         {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             return await client.SwitchGuestVmNetworkAdapterAsync(
                 new GuestVmNetworkSwitchCommandRequest
                 {
@@ -9939,7 +9477,7 @@ public sealed partial class App : Application
                     AdapterName = normalizedAdapterName,
                     SwitchName = normalizedSwitchName
                 },
-                CancellationToken.None);
+                timeout.Token);
         }
         catch (Exception ex)
         {
@@ -9957,21 +9495,12 @@ public sealed partial class App : Application
                 AdapterName = normalizedAdapterName,
                 SwitchName = normalizedSwitchName,
                 ErrorCode = "transport_failed",
-                Message = string.IsNullOrWhiteSpace(ex.Message)
+                Message = ex is OperationCanceledException
+                    ? "Zeitüberschreitung. Der Wechsel kann bereits erfolgt sein. Bitte Netzwerkdaten aktualisieren."
+                    : string.IsNullOrWhiteSpace(ex.Message)
                     ? "Switch-Wechsel konnte nicht an den Host gesendet werden."
                     : ex.Message.Trim()
             };
-        }
-    }
-
-    private async Task RefreshAfterGuestVmNetworkSwitchAsync()
-    {
-        try
-        {
-            await HandleHostFeatureRefreshSignalAsync(CancellationToken.None);
-        }
-        catch
-        {
         }
     }
 
@@ -10530,12 +10059,6 @@ public sealed partial class App : Application
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern bool ShutdownBlockReasonCreate(IntPtr hWnd, string pwszReason);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool ShutdownBlockReasonDestroy(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

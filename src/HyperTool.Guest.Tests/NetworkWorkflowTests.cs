@@ -1,0 +1,135 @@
+using System.Diagnostics;
+using System.Text;
+using HyperTool.Models;
+using HyperTool.Services;
+using Xunit;
+
+namespace HyperTool.Guest.Tests;
+
+public class NetworkWorkflowTests
+{
+    [Theory]
+    [InlineData("")]
+    [InlineData(".")]
+    [InlineData(" LOCALHOST ")]
+    [InlineData("::1")]
+    [InlineData("127.0.0.1")]
+    public void LocalConsoleUsesLoopback(string host)
+    {
+        Assert.Equal("localhost", HyperVPowerShellService.ConsoleTarget(host));
+        Assert.Equal("localhost", HyperVPowerShellService.ConsoleTarget(Environment.MachineName));
+        Assert.Equal("vmserver.example", HyperVPowerShellService.ConsoleTarget(" vmserver.example "));
+    }
+
+    [Fact]
+    public async Task TrayAndWindowShareOnlyPendingReads()
+    {
+        var reads = new GuestNetworkReads();
+        var pending = new TaskCompletionSource<GuestVmNetworkOverviewResult>();
+        var requests = 0;
+        Task<GuestVmNetworkOverviewResult> Fetch() { requests++; return pending.Task; }
+        var a = reads.ReadAsync(Fetch);
+        var b = reads.ReadAsync(Fetch);
+        pending.SetResult(new() { Success = false });
+        await Task.WhenAll(a, b);
+        Assert.Equal(1, requests);
+        await reads.ReadAsync(Fetch);
+        Assert.Equal(2, requests);
+    }
+
+    [Fact]
+    public async Task LateResponseBeforeSwitchIsDiscarded()
+    {
+        var reads = new GuestNetworkReads();
+        var old = new TaskCompletionSource<GuestVmNetworkOverviewResult>();
+        var current = new TaskCompletionSource<GuestVmNetworkOverviewResult>();
+        var requests = 0;
+        Task<GuestVmNetworkOverviewResult> Fetch() => ++requests == 1 ? old.Task : current.Task;
+        var a = reads.ReadAsync(Fetch);
+        reads.Invalidate();
+        var b = reads.ReadAsync(Fetch);
+        old.SetResult(new() { VmName = "old" });
+        current.SetResult(new() { VmName = "new" });
+        Assert.Equal("new", (await a).VmName);
+        Assert.Same(await a, await b);
+        Assert.Equal(2, requests);
+    }
+
+    [Theory]
+    [InlineData(0, "Private", "Public")]
+    [InlineData(42, "DomainAuthenticated", "Private")]
+    [InlineData(42, "Public", "DomainAuthenticated")]
+    public void InvalidProfileCannotRequestElevation(int index, string current, string requested)
+    {
+        Assert.Throws<InvalidOperationException>(() => HyperVPowerShellService.BuildNetworkProfileScript(
+            new() { AdapterName = "NIC", InterfaceIndex = index, NetworkProfileName = "LAN", NetworkProfileCategory = current }, requested));
+    }
+
+    // Only stand-ins, with module autoloading disabled. No actual network changes or UAC prompts.
+    private static async Task<(int ExitCode, string Output)> RunSimulationAsync(string script)
+    {
+        var ps = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        var command = "$PSModuleAutoLoadingPreference='None'; $ErrorActionPreference='Stop';\n" + script;
+        ps.Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+        using var process = Process.Start(ps)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var errors = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        await errors;
+        return (process.ExitCode, (await output).Trim());
+    }
+
+    [Theory]
+    [InlineData("NIC2", "Dock", "connected-NIC2\r\nChanged")]
+    [InlineData("NIC2", null, "disconnected-NIC2\r\nChanged")]
+    [InlineData("NIC1", "Dock", "Unchanged")]
+    [InlineData(null, "Dock", "")]
+    [InlineData("NIC3", "Dock", "")]
+    [InlineData("NIC2", "NoSuchSwitch", "")]
+    public async Task SwitchChangesOneExactAdapterOrNone(string? adapter, string? target, string expected)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var script = """
+            function Get-VMNetworkAdapter {
+                [pscustomobject]@{ VMName='demo'; Name='NIC1'; SwitchName='Dock' }
+                [pscustomobject]@{ VMName='demo'; Name='NIC2'; SwitchName='Default' }
+            }
+            function Get-VMSwitch { [pscustomobject]@{ Name='Dock' } }
+            function Connect-VMNetworkAdapter($VMNetworkAdapter,$VMSwitch) { 'connected-' + $VMNetworkAdapter.Name }
+            function Disconnect-VMNetworkAdapter($VMNetworkAdapter) { 'disconnected-' + $VMNetworkAdapter.Name }
+            """ + "\n" + HyperVPowerShellService.BuildSwitchScript("demo", adapter, target);
+        var result = await RunSimulationAsync(script);
+        Assert.Equal(expected, result.Output);
+        Assert.Equal(expected.Length > 0, result.ExitCode == 0);
+    }
+
+    [Theory]
+    [InlineData("Public", "LAN", true, 0, "changed")]
+    [InlineData("Private", "LAN", true, 0, "")]
+    [InlineData("DomainAuthenticated", "LAN", true, 6, "")]
+    [InlineData("Public", "Other", true, 5, "")]
+    [InlineData("Public", "LAN", false, 7, "changed")]
+    public async Task OnlyVerifiedProfileReportsSuccess(string category, string network, bool effective, int exit, string output)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var mutation = HyperVPowerShellService.BuildNetworkProfileScript(
+            new() { InterfaceIndex = 42, AdapterName = "NIC[1]", NetworkProfileName = "LAN", NetworkProfileCategory = "Public" }, "Private");
+        var simulated = $$"""
+            function Import-Module {}
+            function Start-Sleep {}
+            $row = [pscustomobject]@{ InterfaceIndex=42; InterfaceAlias='NIC[1]'; Name='{{network}}'; NetworkCategory='{{category}}' }
+            function Get-NetConnectionProfile { $row; [pscustomobject]@{ InterfaceIndex=71; NetworkCategory='Private' } }
+            function Set-NetConnectionProfile($InputObject,$NetworkCategory) {
+                if ($InputObject.InterfaceIndex -ne 42) { throw 'Incorrect adapter' }
+                if ('{{effective}}' -eq 'True') { $InputObject.NetworkCategory = $NetworkCategory }
+                'changed'
+            }
+            """ + "\n" + mutation;
+        var result = await RunSimulationAsync(simulated);
+        Assert.Equal(output, result.Output);
+        Assert.Equal(exit, result.ExitCode);
+    }
+}

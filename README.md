@@ -2,14 +2,20 @@
 
 Mit HyperTool verwaltest du virtuelle Maschinen auf dem Windows-Host und nutzt USB-Geräte und freigegebene Ordner im Gast. Host und WinUI-Gast tauschen Status und Steuerbefehle über Hyper-V-Sockets aus. Häufige Aktionen erreichst du direkt über das Tray.
 
-**[Version 3.0.1 herunterladen](https://github.com/kaktools/HyperTool/releases/tag/v3.0.1)** · [Änderungen](RELEASE_NOTES.md) · [USB und Auto-Connect](docs/USB-3.0.1.md) · [Architektur und Tests](docs/V3-Analyse.md)
+**[HyperTool 3.0.3 herunterladen](https://github.com/kaktools/HyperTool/releases/tag/v3.0.3)** · [Änderungen](RELEASE_NOTES.md) · [Architektur und Tests](docs/V3-Analyse.md)
 
 | Installation | Download für Windows |
 |---|---|
-| Auf dem Hyper-V-Host | [HyperTool Host · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.1/HyperTool-Setup-3.0.1.exe) |
-| In einer 64-Bit-VM | [HyperTool Guest · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.1/HyperTool-Guest-Setup-3.0.1.exe) |
+| Auf dem Hyper-V-Host | [HyperTool Host · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.3/HyperTool-Setup-3.0.3.exe) |
+| In einer 64-Bit-VM | [HyperTool Guest · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.3/HyperTool-Guest-Setup-3.0.3.exe) |
 
-Die Installer sind unsigniert. Mit `Get-FileHash -Algorithm SHA256 <Dateipfad>` kannst du den Download mit den [SHA-256-Prüfsummen](https://github.com/kaktools/HyperTool/releases/download/v3.0.1/SHA256SUMS.txt) vergleichen.
+Die Installer sind unsigniert. Mit `Get-FileHash -Algorithm SHA256 <Dateipfad>` kannst du den Download mit den [SHA-256-Prüfsummen](https://github.com/kaktools/HyperTool/releases/download/v3.0.3/SHA256SUMS.txt) vergleichen.
+
+## Neu in 3.0.3
+
+- **USB beim Herunterfahren** · Der Gast trennt die importierten USB/IP-Geräte und prüft die Portliste erneut. Der Host schließt seine Verbindungen und behält dauerhafte Freigaben bei. [Ablauf und Zeitlimits](docs/Shutdown-3.0.3.md)
+- **Netzwerk und VMConnect** · Wähle die Netzwerkkarte für den Switchwechsel oder das Windows-Netzprofil gezielt aus. Den Sitzungsmodus einer einzelnen VM wechselst du in der VMConnect-Symbolleiste. [Anleitung für Netzwerk und Konsole](docs/Netzwerk-3.0.2.md)
+- **Bedienung** · Die kompakte Schnellsuche zeigt Treffer erst beim Tippen. Host und Guest haben neue Kopfzeilen und kürzere Start- und Endanzeigen.
 
 | Host · VM-Verwaltung | Gast · USB-Geräte |
 |---|---|
@@ -17,15 +23,15 @@ Die Installer sind unsigniert. Mit `Get-FileHash -Algorithm SHA256 <Dateipfad>` 
 
 Beispieldaten aus V3. Weitere Ansichten zeigen den [Host im hellen Design](docs/V3-WinUI-light.png) und den [Gast im dunklen Design](docs/V3-Guest-dark.png).
 
-## Installation und Umstieg von V2
+## Installation und Update
 
 1. **Einstellungen sichern.** V2 und V3 verwenden dieselben Installationskennungen und Konfigurationspfade. Beende beide Anwendungen über das Tray. V3 ersetzt die jeweilige V2-Installation.
 2. **Host zuerst installieren.** Verwende Windows 10 oder 11 x64 mit aktiviertem Hyper-V. Für USB-Freigaben benötigt der Host [usbipd-win](https://github.com/dorssel/usbipd-win).
 3. **Gast aktualisieren.** Installiere in jeder 64-Bit-VM den WinUI-Gast. Für USB brauchst du [usbip-win2](https://github.com/vadimgrn/usbip-win2). Für gemeinsame Ordner im WinUI-Gast brauchst du [WinFsp](https://github.com/winfsp/winfsp). Die WinUI-Installer bieten die zugehörigen Komponenten als optionale Downloads an.
-4. **Verbindung prüfen.** Öffne im WinUI-Gast mit **Strg+K** den Eintrag **Hyper-V Socket testen**. Prüfe danach USB und Ordner mit einem Testgerät und einem Testordner.
+4. **Verbindung prüfen.** Drücke im Gast **Strg+K**, gib **Socket** ein und wähle **Hyper-V Socket testen**. Prüfe danach USB und Ordner mit einem Testgerät und einem Testordner.
 
 > **Einsatzbereich**
-> Verwende die Freigaben nur mit vertrauenswürdigen VMs. Der Ordnerkatalog ist gemeinsam, eine individuelle Zugriffsliste pro VM fehlt. Die automatisierten Tests decken den Portwechsel und den Nachrichtenversand über lokale Sockets ab. Der Praxistest unter Hyper-V mit physischen USB-Geräten steht noch aus.
+> Verwende die Freigaben nur mit vertrauenswürdigen VMs. Der Ordnerkatalog ist gemeinsam, eine individuelle Zugriffsliste pro VM fehlt. Die Tests für das Herunterfahren verwenden simulierte USB/IP-Ports. Der Praxistest mit physischen USB-Geräten in einer Hyper-V-VM steht noch aus.
 
 ## Die wichtigsten Abläufe
 
@@ -37,7 +43,7 @@ Beispieldaten aus V3. Weitere Ansichten zeigen den [Host im hellen Design](docs/
 
 ### Auto-Connect nach einem Portwechsel
 
-Version 3.0.1 erkennt bereits freigegebene Geräte und ordnet Hardwareprofile auch nach dem Umstecken zu. Besteht ein altes Profil ausschließlich aus einer Bus-ID, aktiviere Auto-Connect einmal neu am gewünschten Gerät. Mehrdeutige Zuordnungen erfordern eine manuelle Auswahl. Bei baugleichen Geräten kann die Modellkennung allein die einzelnen Exemplare nicht unterscheiden.
+Der Gast erkennt bereits freigegebene Geräte und ordnet Hardwareprofile auch nach dem Umstecken zu. Besteht ein altes Profil ausschließlich aus einer Bus-ID, aktiviere Auto-Connect einmal neu am gewünschten Gerät. Mehrdeutige Zuordnungen erfordern eine manuelle Auswahl. Bei baugleichen Geräten kann die Modellkennung allein die einzelnen Exemplare nicht unterscheiden.
 
 [USB-Diagnose und Testabläufe](docs/USB-3.0.1.md)
 

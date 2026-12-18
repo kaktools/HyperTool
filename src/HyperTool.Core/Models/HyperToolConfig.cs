@@ -16,7 +16,7 @@ public sealed class HyperToolConfig
 
     public string DefaultSwitchName { get; set; } = "Default Switch";
 
-    public string VmConnectComputerName { get; set; } = string.Empty;
+    public string VmConnectComputerName { get; set; } = "localhost";
 
     public string LastKnownHostComputerName { get; set; } = Environment.MachineName;
 

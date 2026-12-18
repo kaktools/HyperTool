@@ -1,5 +1,34 @@
 # HyperTool Release Notes
 
+## v3.0.3 · 18. Dezember 2026
+
+**HyperTool Host und Guest für Windows x64** enthalten alle Änderungen seit v3.0.1. Die Verbesserungen aus dem Zwischenstand 3.0.2 sind in diesem Release enthalten.
+
+### USB beim Herunterfahren
+
+- Bei Abmeldung, Neustart und Herunterfahren beginnt die Bereinigung erst, wenn Windows das Sitzungsende bestätigt. Bei einem Abbruch bleiben die Verbindungen bestehen.
+- Der Gast stoppt Auto-Connect, ermittelt die importierten USB/IP-Ports und trennt die HyperTool-Geräte einzeln. Er prüft die Zuordnung vor jedem erneuten Versuch und meldet bestätigte Trennungen an den Host. „Beim Beenden der App trennen“ gilt nur für das normale Beenden der App.
+- Der Host stoppt Hintergrundabfragen und schließt die Hyper-V-Sockets. Beim Windows-Shutdown bleiben dauerhafte usbipd-Freigaben erhalten. Beim normalen Beenden kann HyperTool sie mit bereits vorhandenen Administratorrechten entfernen.
+- Für die USB-Bereinigung hat der Gast beim Windows-Shutdown vier Sekunden Zeit. Bei Zeitüberschreitungen oder verbleibenden Ports findest du Hinweise im Log. [Ablauf und Testanleitung](docs/Shutdown-3.0.3.md)
+
+### Netzwerk und Konsole
+
+- **Hostnetzwerk & Profile** zeigt das Windows-Profil je Adapter. HyperTool fordert bei Bedarf Administratorrechte an und prüft die Änderung am ausgewählten Netzwerk.
+- Ein Switchwechsel betrifft genau eine Netzwerkkarte. Bei fehlender oder mehrdeutiger Zuordnung bricht HyperTool ab. Ein bereits aktiver Switch löst keinen erneuten Verbindungsaufbau und keinen HNS-Neustart aus.
+- Guest und Tray teilen laufende Netzwerkanfragen. Beim Wechsel aus dem Gast bleibt die am Host ausgewählte VM erhalten.
+- **VMConnect** verwendet für den eigenen Rechner `localhost`. „VMConnect-Optionen beim Öffnen anzeigen“ steuert den Dialog `/edit`. Den Modus einer einzelnen Sitzung wechselst du in der VMConnect-Symbolleiste. Die lokale Hyper-V-Richtlinie betrifft alle VMs des Hosts. [Sitzungsmodus und Netzwechsel](docs/Netzwerk-3.0.2.md)
+- „Konsole neu aufbauen“ schließt nur die von dieser HyperTool-Instanz für die ausgewählte VM gestartete Konsole.
+
+### Bedienung
+
+**Strg+K** fokussiert die kompaktere Schnellsuche. Treffer erscheinen erst beim Tippen. Die Kopfzeile zeigt Rolle und Version. Die Start- und Endanzeigen sind kürzer.
+
+### Update und Prüfstand
+
+Sichere die Einstellungen, beende beide Apps über das Tray und aktualisiere zuerst den Host, danach die Gäste. Die beiden x64-Installer sind unsigniert. Vergleiche die SHA-256-Prüfsummen mit der beiliegenden `SHA256SUMS.txt`.
+
+97 automatisierte Tests bestanden. Das Windows-Sitzungsende wurde zusätzlich mit einem isolierten Fenster und simulierten USB/IP-Ports geprüft. Der Shutdown-Test mit physischen USB-Geräten in einer Hyper-V-VM steht noch aus.
+
 ## v3.0.1 · 13. Dezember 2026
 
 **HyperTool V3 für Host und Gast** bringt eine gemeinsame Schnellsuche, überarbeitete VM-Steuerung und einen verbesserten USB-Abgleich. Diese Version enthält die Änderungen seit dem letzten GitHub-Release v2.7.1.

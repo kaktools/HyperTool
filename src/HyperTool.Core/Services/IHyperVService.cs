@@ -50,7 +50,7 @@ public interface IHyperVService
 
     Task<string?> GetVmCurrentSwitchNameAsync(string vmName, CancellationToken cancellationToken);
 
-    Task ConnectVmNetworkAdapterAsync(string vmName, string switchName, string? adapterName, CancellationToken cancellationToken);
+    Task<bool> ConnectVmNetworkAdapterAsync(string vmName, string switchName, string? adapterName, CancellationToken cancellationToken);
 
     Task DisconnectVmNetworkAdapterAsync(string vmName, string? adapterName, CancellationToken cancellationToken);
 
@@ -58,7 +58,10 @@ public interface IHyperVService
 
     Task<string> GetHostNetworkProfileCategoryAsync(CancellationToken cancellationToken);
 
-    Task SetHostNetworkProfileCategoryAsync(string adapterName, string networkCategory, CancellationToken cancellationToken);
+    Task<bool> GetEnhancedSessionPolicyAsync(CancellationToken cancellationToken);
+    Task SetEnhancedSessionPolicyAsync(bool enabled, CancellationToken cancellationToken);
+
+    Task SetHostNetworkProfileCategoryAsync(HostNetworkAdapterInfo adapter, string networkCategory, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<HostNetworkAdapterInfo>> GetHostNetworkAdaptersWithUplinkAsync(CancellationToken cancellationToken);
 

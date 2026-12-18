@@ -32,8 +32,7 @@ namespace HyperTool.WinUI;
 
 public sealed partial class App : Application
 {
-    private const string CurrentHostWhatsNewNoticeVersion = "v3.0.1";
-    private const int HostSessionEndingCleanupTimeoutSeconds = 22;
+    private const string CurrentHostWhatsNewNoticeVersion = "v3.0.3";
     private const int HostUsbAutoRefreshFastSeconds = 2;
     private const int HostUsbAutoRefreshSlowSeconds = 3;
     private static readonly TimeSpan HostHyperVMonitorHeartbeatInterval = TimeSpan.FromMinutes(1);
@@ -59,7 +58,7 @@ public sealed partial class App : Application
 
     private ITrayService? _trayService;
     private ITrayControlCenterService? _trayControlCenterService;
-    private bool _isExitRequested;
+    private volatile bool _isExitRequested;
     private bool _isExitSequenceRunning;
     private bool _isRestartInProgress;
     private bool _isFatalErrorShown;
@@ -67,12 +66,9 @@ public sealed partial class App : Application
     private bool _singleInstanceOwned;
     private bool _pendingSingleInstanceShow;
     private bool _isThemeWindowReopenInProgress;
-    private int _usbShutdownCleanupStarted;
-    private readonly object _sessionEndingHookSync = new();
-    private bool _sessionEndingHookRegistered;
-    private int _sessionEndingExitStarted;
-    private int _sessionEndingCleanupStarted;
-    private int _sessionEndingShutdownBlockActive;
+    private readonly object _hostCleanupSync = new();
+    private Task? _hostCleanup;
+    private int _sessionEndStarted;
     private HyperVSocketUsbHostTunnel? _usbHostTunnel;
     private HyperVSocketDiagnosticsHostListener? _usbDiagnosticsHostListener;
     private HyperVSocketSharedFolderCatalogHostListener? _sharedFolderCatalogHostListener;
@@ -282,7 +278,7 @@ public sealed partial class App : Application
         }
 
         RegisterGlobalExceptionHandlers();
-        RegisterSessionEndingHook();
+        SystemEvents.SessionEnded += OnSessionEndedFallback;
 
         try
         {
@@ -476,11 +472,9 @@ public sealed partial class App : Application
                 $"Neue Version erkannt: {currentVersion}",
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
-                "Neu in HyperTool 3.0.1",
-                "• Der Gast erhält auch nach dem Abziehen des letzten USB-Geräts eine aktualisierte Liste.",
-                "• Beim Umstecken übermittelt der Host die Hardwarekennung für den Profilabgleich.",
-                "• Strg + K findet Maschinen, USB-Geräte und Freigaben.",
-                "• Sofortiges Ausschalten und das Aufheben aller USB-Freigaben erfordern eine Bestätigung."
+                "Neu in HyperTool 3.0.3",
+                "• Beim Windows-Shutdown werden Hintergrundaufgaben und USB-Verbindungen frühzeitig beendet.",
+                "• HyperTool startet beim Herunterfahren keine USB-Statusabfrage und keine neue Rechteanforderung."
             });
 
             var dialog = new ContentDialog
@@ -641,9 +635,15 @@ public sealed partial class App : Application
 
     private void AttachMainWindowHandlers(MainWindow window)
     {
-        window.AppWindow.Closing += (_, eventArgs) =>
+        if (WindowsSessionEnd.Register(WinRT.Interop.WindowNative.GetWindowHandle(window),
+                "HyperTool schließt die Host-Verbindungen …", OnWindowsSessionEnd))
+            SystemEvents.SessionEnded -= OnSessionEndedFallback;
+        else
+            Log.Warning("Could not register session window hook, using SessionEnded.");
+
+        window.AppWindow.Closing += (sender, eventArgs) =>
         {
-            if (_isThemeWindowReopenInProgress || _isExitRequested)
+            if (_isThemeWindowReopenInProgress || _isExitRequested || WindowsSessionEnd.IsPending)
             {
                 return;
             }
@@ -661,8 +661,8 @@ public sealed partial class App : Application
 
             if (!_isTrayFunctional || !_minimizeToTray)
             {
-                _isExitRequested = true;
-                StopBackgroundOperationsForExit();
+                eventArgs.Cancel = true;
+                _ = RunExitSequenceAsync(window);
                 return;
             }
 
@@ -686,7 +686,6 @@ public sealed partial class App : Application
 
             _isExitRequested = true;
             StopBackgroundOperationsForExit();
-            UnregisterSessionEndingHook();
 
             await ExecuteUsbShutdownCleanupAsync();
 
@@ -2018,6 +2017,7 @@ public sealed partial class App : Application
             {
                 try
                 {
+                    if (WindowsSessionEnd.IsPending) return;
                     using var process = Process.Start(new ProcessStartInfo
                     {
                         FileName = "powershell.exe",
@@ -2267,7 +2267,7 @@ public sealed partial class App : Application
         try
         {
             var exitAnimationStopwatch = Stopwatch.StartNew();
-            const int inlineExitAnimationDurationMs = 2000;
+            const int inlineExitAnimationDurationMs = 520;
 
             try
             {
@@ -2322,55 +2322,13 @@ public sealed partial class App : Application
         }
     }
 
-    private async Task ExecuteUsbShutdownCleanupAsync(bool forceCleanupDuringSessionEnding = false)
+    private Task ExecuteUsbShutdownCleanupAsync()
     {
-        if (Interlocked.Exchange(ref _usbShutdownCleanupStarted, 1) == 1)
+        lock (_hostCleanupSync)
         {
-            return;
-        }
-
-        var sessionEndingActive = Interlocked.CompareExchange(ref _sessionEndingExitStarted, 0, 0) == 1
-            || Environment.HasShutdownStarted
-            || AppDomain.CurrentDomain.IsFinalizingForUnload();
-
-        if (sessionEndingActive)
-        {
-            Log.Information("USB cleanup on shutdown running in safe mode because OS session ending is in progress.");
-        }
-
-        using var telemetryScope = OrchestrationTelemetry.Begin(
-            operation: "host.shutdown.usb-cleanup",
-            source: "App.ExecuteUsbShutdownCleanupAsync",
-            fingerprint: $"session-ending:{sessionEndingActive}|forced:{forceCleanupDuringSessionEnding}");
-
-        if (_mainViewModel is null)
-        {
-            telemetryScope.MarkSuccess("skipped-no-mainviewmodel");
-            return;
-        }
-
-        if (!_mainViewModel.UsbUnshareOnExit && !forceCleanupDuringSessionEnding)
-        {
-            Log.Information("USB cleanup on shutdown skipped by setting (UsbUnshareOnExit=false).");
-            telemetryScope.MarkSuccess("skipped-by-setting");
-            return;
-        }
-
-        if (!_mainViewModel.UsbUnshareOnExit && forceCleanupDuringSessionEnding)
-        {
-            Log.Information("USB cleanup on shutdown is forced during SessionEnding although UsbUnshareOnExit=false.");
-        }
-
-        try
-        {
-            var detachOnly = sessionEndingActive;
-            await _mainViewModel.UnshareAllSharedUsbOnShutdownAsync(detachOnlyDuringSessionEnding: detachOnly);
-            telemetryScope.MarkSuccess(detachOnly ? "detach-only" : "full-cleanup");
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "USB cleanup on shutdown failed.");
-            telemetryScope.MarkFailure("cleanup-failed", ex);
+            if (_mainViewModel is null || WindowsSessionEnd.IsPending || Volatile.Read(ref _sessionEndStarted) != 0)
+                return Task.CompletedTask;
+            return _hostCleanup ??= _mainViewModel.CloseHostUsbAsync(_mainViewModel.UsbUnshareOnExit);
         }
     }
 
@@ -2403,173 +2361,42 @@ public sealed partial class App : Application
         }
     }
 
-    private void RegisterSessionEndingHook()
+    private void OnSessionEndedFallback(object? sender, SessionEndedEventArgs e) => OnWindowsSessionEnd();
+
+    private void OnWindowsSessionEnd()
     {
-        lock (_sessionEndingHookSync)
-        {
-            if (_sessionEndingHookRegistered)
-            {
-                return;
-            }
-
-            try
-            {
-                SystemEvents.SessionEnding += OnSystemSessionEnding;
-                _sessionEndingHookRegistered = true;
-                Log.Debug("Windows SessionEnding-Hook registriert (Host).");
-            }
-            catch (Exception ex)
-            {
-                Log.Debug(ex, "Windows SessionEnding-Hook konnte nicht registriert werden (Host).");
-            }
-        }
-    }
-
-    private void UnregisterSessionEndingHook()
-    {
-        lock (_sessionEndingHookSync)
-        {
-            if (!_sessionEndingHookRegistered)
-            {
-                return;
-            }
-
-            try
-            {
-                SystemEvents.SessionEnding -= OnSystemSessionEnding;
-            }
-            catch (Exception ex)
-            {
-                Log.Debug(ex, "Windows SessionEnding-Hook konnte nicht deregistriert werden (Host).");
-            }
-
-            _sessionEndingHookRegistered = false;
-        }
-    }
-
-    private void OnSystemSessionEnding(object? sender, SessionEndingEventArgs e)
-    {
-        if (Interlocked.Exchange(ref _sessionEndingExitStarted, 1) == 1)
-        {
-            return;
-        }
-
+        if (Interlocked.Exchange(ref _sessionEndStarted, 1) != 0) return;
         _isExitRequested = true;
-
         try
         {
+            _mainViewModel?.BeginWindowsShutdown();
             StopBackgroundOperationsForExit();
-            Log.Information("Windows SessionEnding erkannt. Hintergrund-Loops gestoppt. Reason={Reason}", e.Reason);
         }
-        catch (Exception ex)
-        {
-            Log.Debug(ex, "Stoppen der Hintergrund-Loops bei SessionEnding fehlgeschlagen.");
-        }
+        catch (Exception ex) { Log.Debug(ex, "Host background shutdown interrupted."); }
 
-        if (Interlocked.Exchange(ref _sessionEndingCleanupStarted, 1) == 1)
+        // Do not probe usbipd, alter persistent bindings or request elevation during OS shutdown.
+        // Closing our socket ends only the forwards owned by this process.
+        var resources = new IDisposable?[] { _usbHostTunnel, _usbDiagnosticsHostListener,
+            _hostIdentityHostListener, _usbChangeNotificationHostListener, _resourceMonitorHostListener,
+            _fileHostListener, _sharedFolderCatalogHostListener };
+        var cleanup = Task.Run(async () =>
         {
-            return;
-        }
-
+            var worker = _mainViewModel?.CloseHostUsbAsync(unshare: false) ?? Task.CompletedTask;
+            foreach (var resource in resources)
+            {
+                try { resource?.Dispose(); }
+                catch (Exception ex) { Log.Debug(ex, "Host listener already closing."); }
+            }
+            await worker;
+        });
         try
         {
-            _mainViewModel?.SetUsbShutdownCleanupMode(true);
+            if (cleanup.Wait(TimeSpan.FromSeconds(3)))
+                Log.Information("Windows session ending. Host listeners and USB worker closed.");
+            else
+                Log.Warning("Windows session ending. Host cleanup deadline reached.");
         }
-        catch
-        {
-        }
-
-        var shutdownBlockEnabled = TryEnableShutdownBlockReason("HyperTool trennt USB-Verbindungen vor dem Herunterfahren …");
-        try
-        {
-            var cleanupTask = Task.Run(() => ExecuteUsbShutdownCleanupAsync(forceCleanupDuringSessionEnding: true));
-            if (!cleanupTask.Wait(TimeSpan.FromSeconds(HostSessionEndingCleanupTimeoutSeconds)))
-            {
-                Log.Warning("USB cleanup during SessionEnding reached timeout window. TimeoutSeconds={TimeoutSeconds}", HostSessionEndingCleanupTimeoutSeconds);
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "USB cleanup during SessionEnding failed.");
-        }
-        finally
-        {
-            try
-            {
-                _mainViewModel?.SetUsbShutdownCleanupMode(false);
-            }
-            catch
-            {
-            }
-
-            if (shutdownBlockEnabled)
-            {
-                TryDisableShutdownBlockReason();
-            }
-        }
-    }
-
-    private bool TryEnableShutdownBlockReason(string reason)
-    {
-        if (_mainWindow is null)
-        {
-            return false;
-        }
-
-        if (Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 1) == 1)
-        {
-            return true;
-        }
-
-        try
-        {
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_mainWindow);
-            if (hwnd == nint.Zero)
-            {
-                Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-                return false;
-            }
-
-            var created = ShutdownBlockReasonCreate(hwnd, reason);
-            if (!created)
-            {
-                Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-                return false;
-            }
-
-            Log.Debug("Windows shutdown temporarily blocked to finish USB cleanup. Reason={Reason}", reason);
-            return true;
-        }
-        catch
-        {
-            Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-            return false;
-        }
-    }
-
-    private void TryDisableShutdownBlockReason()
-    {
-        if (_mainWindow is null)
-        {
-            Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-            return;
-        }
-
-        try
-        {
-            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_mainWindow);
-            if (hwnd != nint.Zero)
-            {
-                _ = ShutdownBlockReasonDestroy(hwnd);
-            }
-        }
-        catch
-        {
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _sessionEndingShutdownBlockActive, 0);
-        }
+        catch (Exception ex) { Log.Debug(ex, "Host shutdown cleanup interrupted."); }
     }
 
     private void StartUsbDiagnosticsLoop()
@@ -3086,6 +2913,7 @@ public sealed partial class App : Application
 
     private void ProcessDiagnosticsAck(HyperVSocketDiagnosticsAck ack, bool isThemeRestart)
     {
+        if (_isExitRequested) return;
         var eventType = (ack.EventType ?? string.Empty).Trim();
         var isUsbConnectionEvent = string.Equals(eventType, "usb-connected", StringComparison.OrdinalIgnoreCase)
             || string.Equals(eventType, "usb-disconnected", StringComparison.OrdinalIgnoreCase)
@@ -4062,7 +3890,6 @@ public sealed partial class App : Application
 
         _isExitRequested = true;
         StopBackgroundOperationsForExit();
-        UnregisterSessionEndingHook();
         ShutdownSingleInstanceInfrastructure();
         Microsoft.UI.Xaml.Application.Current.Exit();
     }
@@ -4356,6 +4183,7 @@ public sealed partial class App : Application
 
         try
         {
+            WindowsSessionEnd.CheckCommandStart();
             using var process = Process.Start(startInfo)
                                 ?? throw new InvalidOperationException("usbipd konnte nicht gestartet werden.");
 
@@ -5032,32 +4860,11 @@ public sealed partial class App : Application
             return;
         }
 
-        var selectedVm = _mainViewModel.SelectedVm;
-        if (selectedVm is null)
-        {
-            return;
-        }
-
-        var resultVmId = (switchResult.VmId ?? string.Empty).Trim();
-        var resultVmName = (switchResult.VmName ?? string.Empty).Trim();
-        var selectedVmId = (selectedVm.VmId ?? string.Empty).Trim();
-        var selectedVmName = (selectedVm.Name ?? string.Empty).Trim();
-
-        var isSameVm = (!string.IsNullOrWhiteSpace(resultVmId)
-                && string.Equals(resultVmId, selectedVmId, StringComparison.OrdinalIgnoreCase))
-            || (!string.IsNullOrWhiteSpace(resultVmName)
-                && string.Equals(resultVmName, selectedVmName, StringComparison.OrdinalIgnoreCase));
-
-        if (!isSameVm)
-        {
-            return;
-        }
-
         async Task refreshAsync()
         {
             try
             {
-                await _mainViewModel.RefreshVmStatusCommand.ExecuteAsync(null);
+                await _mainViewModel.RefreshNetworkAfterChangeAsync(switchResult.VmName);
             }
             catch (Exception ex)
             {
@@ -5328,6 +5135,7 @@ public sealed partial class App : Application
                 RedirectStandardOutput = true
             };
 
+            WindowsSessionEnd.CheckCommandStart();
             using var process = Process.Start(psi);
             if (process is null)
             {
@@ -5366,9 +5174,4 @@ public sealed partial class App : Application
     [DllImport("user32.dll")]
     private static extern bool IsIconic(nint hWnd);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool ShutdownBlockReasonCreate(nint hWnd, string pwszReason);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool ShutdownBlockReasonDestroy(nint hWnd);
 }

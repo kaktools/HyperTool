@@ -504,6 +504,7 @@ public sealed class HyperVPowerShellService : IHyperVService
                 WindowStyle = ProcessWindowStyle.Hidden
             };
 
+            WindowsSessionEnd.CheckCommandStart(cancellationToken);
             using var process = Process.Start(startInfo)
                 ?? throw new InvalidOperationException("Erhöhter PowerShell-Prozess konnte nicht gestartet werden.");
 
@@ -812,22 +813,46 @@ public sealed class HyperVPowerShellService : IHyperVService
         return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     }
 
-    public Task ConnectVmNetworkAdapterAsync(string vmName, string switchName, string? adapterName, CancellationToken cancellationToken)
+    public async Task<bool> ConnectVmNetworkAdapterAsync(string vmName, string switchName, string? adapterName, CancellationToken cancellationToken)
     {
-        var script = string.IsNullOrWhiteSpace(adapterName)
-            ? $"Connect-VMNetworkAdapter -VMName {ToPsSingleQuoted(vmName)} -SwitchName {ToPsSingleQuoted(switchName)}"
-            : $"Connect-VMNetworkAdapter -VMName {ToPsSingleQuoted(vmName)} -Name {ToPsSingleQuoted(adapterName)} -SwitchName {ToPsSingleQuoted(switchName)}";
-
-        return InvokeNonQueryAsync(script, cancellationToken);
+        ArgumentException.ThrowIfNullOrWhiteSpace(switchName);
+        var output = await InvokePowerShellAsync(BuildSwitchScript(vmName, adapterName, switchName), cancellationToken);
+        return output.Trim() == "Changed";
     }
 
     public Task DisconnectVmNetworkAdapterAsync(string vmName, string? adapterName, CancellationToken cancellationToken)
-    {
-        var script = string.IsNullOrWhiteSpace(adapterName)
-            ? $"Disconnect-VMNetworkAdapter -VMName {ToPsSingleQuoted(vmName)}"
-            : $"Disconnect-VMNetworkAdapter -VMName {ToPsSingleQuoted(vmName)} -Name {ToPsSingleQuoted(adapterName)}";
+        => InvokeNonQueryAsync(BuildSwitchScript(vmName, adapterName, null), cancellationToken);
 
-        return InvokeNonQueryAsync(script, cancellationToken);
+    private static string Literal(string value) =>
+            $"[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{Convert.ToBase64String(Encoding.UTF8.GetBytes(value))}'))";
+    private static string SelectAdapter(string vmName, string? adapterName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(vmName);
+        return $$"""
+            $vm = {{Literal(vmName)}}
+            $nic = {{Literal(adapterName ?? "")}}
+            $cards = @(Get-VMNetworkAdapter -VMName $vm | Where-Object {
+                $_.VMName -eq $vm -and (!$nic -or $_.Name -eq $nic)
+            })
+            if ($cards.Count -ne 1) { throw 'Netzwerkkarte fehlt oder ist nicht eindeutig. Bitte genau eine Karte auswählen.' }
+            $card = $cards[0]
+            """;
+    }
+
+    internal static string BuildSwitchScript(string vmName, string? adapterName, string? switchName)
+    {
+        return SelectAdapter(vmName, adapterName) + "\n" + $$"""
+            $target = {{Literal(switchName ?? "")}}
+            if ([string]$card.SwitchName -eq $target) { 'Unchanged'; return }
+            if ($target) {
+                $switches = @(Get-VMSwitch | Where-Object { $_.Name -eq $target })
+                if ($switches.Count -ne 1) { throw 'Switch fehlt oder ist nicht eindeutig. Bitte Switches neu laden.' }
+                Connect-VMNetworkAdapter -VMNetworkAdapter $card -VMSwitch $switches[0]
+            } else {
+                Disconnect-VMNetworkAdapter -VMNetworkAdapter $card
+            }
+            'Changed'
+            """;
     }
 
     public Task RenameVmNetworkAdapterAsync(string vmName, string adapterName, string newAdapterName, CancellationToken cancellationToken)
@@ -842,7 +867,7 @@ public sealed class HyperVPowerShellService : IHyperVService
             throw new ArgumentException("Neuer Adaptername darf nicht leer sein.", nameof(newAdapterName));
         }
 
-        var script = $"Rename-VMNetworkAdapter -VMName {ToPsSingleQuoted(vmName)} -Name {ToPsSingleQuoted(adapterName)} -NewName {ToPsSingleQuoted(newAdapterName)}";
+        var script = SelectAdapter(vmName, adapterName) + $"\nRename-VMNetworkAdapter -VMNetworkAdapter $card -NewName ({Literal(newAdapterName)})";
         return InvokeNonQueryAsync(script, cancellationToken);
     }
 
@@ -858,10 +883,16 @@ public sealed class HyperVPowerShellService : IHyperVService
             throw new ArgumentException("Adaptername darf nicht leer sein.", nameof(adapterName));
         }
 
-        var normalizedSwitch = (switchName ?? string.Empty).Trim();
-        var script = string.IsNullOrWhiteSpace(normalizedSwitch)
-            ? $"Add-VMNetworkAdapter -VMName {ToPsSingleQuoted(vmName)} -Name {ToPsSingleQuoted(adapterName)}"
-            : $"Add-VMNetworkAdapter -VMName {ToPsSingleQuoted(vmName)} -Name {ToPsSingleQuoted(adapterName)} -SwitchName {ToPsSingleQuoted(normalizedSwitch)}";
+        var script = $$"""
+            $name = {{Literal(vmName)}}
+            $vm = @(Get-VM -Name $name | Where-Object { $_.Name -eq $name })
+            if ($vm.Count -ne 1) { throw 'VM fehlt oder ist nicht eindeutig.' }
+            $nic = {{Literal(adapterName)}}
+            if (Get-VMNetworkAdapter -VM $vm[0] | Where-Object { $_.Name -eq $nic }) { throw 'Dieser Adaptername ist bereits vergeben.' }
+            $switchName = {{Literal(switchName?.Trim() ?? "")}}
+            if ($switchName) { Add-VMNetworkAdapter -VM $vm[0] -Name $nic -SwitchName $switchName }
+            else { Add-VMNetworkAdapter -VM $vm[0] -Name $nic }
+            """;
 
         return InvokeNonQueryAsync(script, cancellationToken);
     }
@@ -878,7 +909,7 @@ public sealed class HyperVPowerShellService : IHyperVService
             throw new ArgumentException("Adaptername darf nicht leer sein.", nameof(adapterName));
         }
 
-        var script = $"Remove-VMNetworkAdapter -VMName {ToPsSingleQuoted(vmName)} -Name {ToPsSingleQuoted(adapterName)} -Confirm:$false";
+        var script = SelectAdapter(vmName, adapterName) + "\nRemove-VMNetworkAdapter -VMNetworkAdapter $card -Confirm:$false";
         return InvokeNonQueryAsync(script, cancellationToken);
     }
 
@@ -901,152 +932,72 @@ public sealed class HyperVPowerShellService : IHyperVService
                 if ($null -ne $_.NetworkCategory) { $_.NetworkCategory.ToString() } else { '' }
             } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
-            if ($categories -contains 'Public')
-            {
-                'Public'
-                return
-            }
-
-            if ($categories -contains 'DomainAuthenticated')
-            {
-                'DomainAuthenticated'
-                return
-            }
-
-            if ($categories -contains 'Private')
-            {
-                'Private'
-                return
-            }
-
-            if ($categories.Count -gt 0)
-            {
-                $categories[0]
-                return
-            }
-
-            'Unknown'
+            $unique = @($categories | Sort-Object -Unique)
+            if ($unique.Count -gt 1) { 'Mixed' }
+            elseif ($unique.Count -eq 1) { $unique[0] }
+            else { 'Unknown' }
             """;
 
-        var output = await InvokePowerShellAsync(script, cancellationToken);
-        return string.IsNullOrWhiteSpace(output) ? "Unknown" : output.Trim();
+        return (await InvokePowerShellAsync(script, cancellationToken, requireHyperVModule: false)).Trim();
     }
 
-    public async Task SetHostNetworkProfileCategoryAsync(string adapterName, string networkCategory, CancellationToken cancellationToken)
+    public async Task<bool> GetEnhancedSessionPolicyAsync(CancellationToken cancellationToken)
     {
-        var script =
-            $"$adapterName = {ToPsSingleQuoted(adapterName ?? string.Empty)}; " +
-            $"$networkCategory = {ToPsSingleQuoted(networkCategory ?? string.Empty)}; " +
-            "$networkCategory = if ([string]::IsNullOrWhiteSpace($networkCategory)) { '' } else { $networkCategory.Trim() }; " +
-            "if ($networkCategory -notin @('Public','Private')) { throw \"Ungültige Netzprofil-Kategorie. Erlaubt: Public oder Private.\" }; " +
-            "if (-not (Get-Command Get-NetConnectionProfile -ErrorAction SilentlyContinue)) { throw \"PowerShell-Cmdlet 'Get-NetConnectionProfile' ist nicht verfügbar.\" }; " +
-            "if (-not (Get-Command Set-NetConnectionProfile -ErrorAction SilentlyContinue)) { throw \"PowerShell-Cmdlet 'Set-NetConnectionProfile' ist nicht verfügbar.\" }; " +
-            "$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); " +
-            "if (-not $isAdmin) { throw \"Zum Ändern des Host-Netzprofils sind Administratorrechte erforderlich.\" }; " +
-            "$profiles = @(); " +
-            "if (-not [string]::IsNullOrWhiteSpace($adapterName)) { " +
-            "  $profiles = @(Get-NetConnectionProfile -InterfaceAlias $adapterName -ErrorAction SilentlyContinue); " +
-            "}; " +
-            "if ($profiles.Count -eq 0 -and [string]::IsNullOrWhiteSpace($adapterName)) { " +
-            "  $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object { ($_.IPv4Connectivity -ne 'Disconnected') -or ($_.IPv6Connectivity -ne 'Disconnected') }); " +
-            "  if ($profiles.Count -eq 0) { $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue) }; " +
-            "}; " +
-            "if ($profiles.Count -eq 0) { throw \"Kein passendes Netzprofil gefunden.\" }; " +
-            "$domainSkipped = 0; " +
-            "$changed = 0; " +
-            "$alreadyTarget = 0; " +
-            "$errors = @(); " +
-            "foreach ($profile in $profiles) { " +
-            "  if ($null -eq $profile.InterfaceIndex) { continue }; " +
-            "  $currentCategory = if ($null -ne $profile.NetworkCategory) { $profile.NetworkCategory.ToString() } else { '' }; " +
-            "  if ($currentCategory -eq 'DomainAuthenticated') { $domainSkipped++; continue }; " +
-            "  if ($currentCategory -eq $networkCategory) { $alreadyTarget++; continue }; " +
-            "  try { " +
-            "    Set-NetConnectionProfile -InterfaceIndex $profile.InterfaceIndex -NetworkCategory $networkCategory -ErrorAction Stop; " +
-            "    $changed++; " +
-            "  } catch { " +
-            "    $message = $_.Exception.Message; " +
-            "    if ([string]::IsNullOrWhiteSpace($message)) { $message = ($_ | Out-String).Trim() }; " +
-            "    if ($message -match 'Network List Manager Policies|Group Policy|Gruppenrichtlinie') { " +
-            "      $errors += \"Gruppenrichtlinie blockiert die Änderung für InterfaceIndex=$($profile.InterfaceIndex).\"; " +
-            "    } else { " +
-            "      $errors += \"InterfaceIndex=$($profile.InterfaceIndex): $message\"; " +
-            "    }; " +
-            "    continue; " +
-            "  }; " +
-            "}; " +
-            "if ($changed -gt 0 -or $alreadyTarget -gt 0) { Write-Output 'HT_OK' } " +
-            "elseif ($domainSkipped -gt 0 -and $errors.Count -eq 0) { throw \"Domänenprofile können nicht manuell geändert werden.\" } " +
-            "elseif ($errors.Count -gt 0) { throw ('Netzprofil konnte nicht geändert werden. ' + ($errors -join ' | ')) } " +
-            "else { throw \"Kein änderbares Netzprofil gefunden.\" }";
-
-        try
-        {
-            await InvokePowerShellElevatedNonQueryAsync(script, cancellationToken, requireHyperVModule: false);
-        }
-        catch (UnauthorizedAccessException ex) when (ex.Message.Contains("UAC", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new UnauthorizedAccessException("UAC-Bestätigung abgebrochen. Netzprofil wurde nicht geändert.");
-        }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("not running PowerShell elevated", StringComparison.OrdinalIgnoreCase)
-                                                 || ex.Message.Contains("Administratorrechte", StringComparison.OrdinalIgnoreCase)
-                                                 || ex.Message.Contains("PermissionDenied", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new UnauthorizedAccessException("Administratorrechte wurden nicht erteilt. Netzprofil wurde nicht geändert.");
-        }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("DomainAuthenticated", StringComparison.OrdinalIgnoreCase)
-                                                 || ex.Message.Contains("Domänenprofile", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("Domänenprofile können nicht manuell geändert werden.");
-        }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("Network List Manager Policies", StringComparison.OrdinalIgnoreCase)
-                                                 || ex.Message.Contains("Group Policy", StringComparison.OrdinalIgnoreCase)
-                                                 || ex.Message.Contains("Gruppenrichtlinie", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("Netzprofiländerung ist durch Gruppenrichtlinie blockiert.");
-        }
-        catch (InvalidOperationException ex) when (ex.Message.Contains("Get-NetConnectionProfile", StringComparison.OrdinalIgnoreCase)
-                                                 || ex.Message.Contains("Set-NetConnectionProfile", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidOperationException("Die benötigten Netzwerk-Cmdlets fehlen auf diesem System (Get/Set-NetConnectionProfile). Prüfe PowerShell/NetTCPIP-Komponenten.");
-        }
+        var result = await InvokePowerShellAsync("(Get-VMHost).EnableEnhancedSessionMode", cancellationToken);
+        return bool.TryParse(result.Trim(), out var allowed) ? allowed
+            : throw new InvalidOperationException("Hyper-V hat keinen Sitzungsmodus gemeldet.");
     }
+
+    public async Task SetEnhancedSessionPolicyAsync(bool enabled, CancellationToken cancellationToken)
+    {
+        var target = enabled ? "$true" : "$false";
+        await InvokePowerShellElevatedNonQueryAsync(
+            $"Import-Module \"$PSHOME\\Modules\\Hyper-V\"; Set-VMHost -EnableEnhancedSessionMode {target}", cancellationToken);
+        if (await GetEnhancedSessionPolicyAsync(cancellationToken) != enabled)
+            throw new InvalidOperationException("Hyper-V hat die Änderung der Richtlinie nicht bestätigt.");
+    }
+
+    internal static string BuildNetworkProfileScript(HostNetworkAdapterInfo adapter, string category)
+    {
+        if (category is not ("Private" or "Public") || adapter.NetworkProfileCategory is not ("Private" or "Public")
+            || adapter.InterfaceIndex <= 0 || string.IsNullOrWhiteSpace(adapter.AdapterName)
+            || string.IsNullOrWhiteSpace(adapter.NetworkProfileName))
+            throw new InvalidOperationException("Kein eindeutig änderbares Netzprofil. Bitte die Adapter aktualisieren.");
+
+        // Even network names supplied by a Wi-Fi access point must remain data inside the elevated process.
+        static string Encode(string value) => Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
+        return $$"""
+            Import-Module "$PSHOME\Modules\NetConnection"
+            $aliasName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{Encode(adapter.AdapterName)}}'))
+            $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{Encode(adapter.NetworkProfileName)}}'))
+            function Read-Target {
+                $p = @(Get-NetConnectionProfile | Where-Object { $_.InterfaceIndex -eq {{adapter.InterfaceIndex}} })
+                if ($p.Count -ne 1 -or $p[0].InterfaceAlias -cne $aliasName -or $p[0].Name -cne $name) { exit 5 }
+                if ($p[0].NetworkCategory -eq 'DomainAuthenticated') { exit 6 }
+                return $p[0]
+            }
+            $profile = Read-Target
+            if ($profile.NetworkCategory -ne '{{category}}') {
+                Set-NetConnectionProfile -InputObject $profile -NetworkCategory {{category}} -Confirm:$false
+                for ($i = 0; $i -lt 6; $i++) {
+                    if ((Read-Target).NetworkCategory -eq '{{category}}') { exit 0 }
+                    Start-Sleep -Milliseconds 250
+                }
+                exit 7
+            }
+            """;
+    }
+
+    public Task SetHostNetworkProfileCategoryAsync(HostNetworkAdapterInfo adapter, string networkCategory, CancellationToken cancellationToken)
+        => InvokePowerShellElevatedNonQueryAsync(BuildNetworkProfileScript(adapter, networkCategory), cancellationToken);
 
     public async Task<IReadOnlyList<HostNetworkAdapterInfo>> GetHostNetworkAdaptersWithUplinkAsync(CancellationToken cancellationToken)
     {
         const string script = """
-            function Resolve-NetworkCategory {
-                param(
-                    [string]$InterfaceAlias,
-                    [int]$InterfaceIndex
-                )
-
-                $profiles = @()
-
-                if (-not [string]::IsNullOrWhiteSpace($InterfaceAlias))
-                {
-                    $profiles = @(Get-NetConnectionProfile -InterfaceAlias $InterfaceAlias -ErrorAction SilentlyContinue)
-                }
-
-                if ($profiles.Count -eq 0 -and $InterfaceIndex -gt 0)
-                {
-                    $profiles = @(Get-NetConnectionProfile -InterfaceIndex $InterfaceIndex -ErrorAction SilentlyContinue)
-                }
-
-                $categories = @($profiles | ForEach-Object {
-                    if ($null -ne $_.NetworkCategory) { $_.NetworkCategory.ToString() } else { '' }
-                } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-
-                if ($categories -contains 'Public') { return 'Public' }
-                if ($categories -contains 'DomainAuthenticated') { return 'DomainAuthenticated' }
-                if ($categories -contains 'Private') { return 'Private' }
-
-                if ($categories.Count -gt 0)
-                {
-                    return $categories[0]
-                }
-
-                return ''
+            $allProfiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)
+            function Resolve-Profile($aliasName, $index) {
+                $profiles = @($allProfiles | Where-Object { $_.InterfaceIndex -eq $index })
+                if ($profiles.Count -eq 1 -and $profiles[0].InterfaceAlias -eq $aliasName) { return $profiles[0] }
             }
 
             $items = @(
@@ -1074,6 +1025,7 @@ public sealed class HyperVPowerShellService : IHyperVService
                         if ($null -ne $_.IPv6DefaultGateway -and -not [string]::IsNullOrWhiteSpace($_.IPv6DefaultGateway.NextHop)) { $gatewayCandidates += $_.IPv6DefaultGateway.NextHop }
                         $gatewayCandidates = @($gatewayCandidates | Select-Object -Unique)
 
+                        $profile = Resolve-Profile $adapter.Name $adapter.ifIndex
                         [pscustomobject]@{
                             AdapterName = if ($null -ne $adapter -and $null -ne $adapter.Name) { $adapter.Name } else { '' }
                             InterfaceDescription = if ($null -ne $adapter -and $null -ne $adapter.InterfaceDescription) { $adapter.InterfaceDescription } else { '' }
@@ -1081,7 +1033,9 @@ public sealed class HyperVPowerShellService : IHyperVService
                             Subnets = if ($prefixes.Count -gt 0) { $prefixes -join ', ' } else { '' }
                             Gateway = if ($gatewayCandidates.Count -gt 0) { $gatewayCandidates -join ', ' } else { '' }
                             DnsServers = if ($dnsServers.Count -gt 0) { $dnsServers -join ', ' } else { '' }
-                            NetworkProfileCategory = Resolve-NetworkCategory -InterfaceAlias $adapter.Name -InterfaceIndex $adapter.ifIndex
+                            InterfaceIndex = [int]$profile.InterfaceIndex
+                            NetworkProfileName = [string]$profile.Name
+                            NetworkProfileCategory = [string]$profile.NetworkCategory
                             IsDefaultSwitch = ($adapter.Name -like 'vEthernet (*Default Switch*)')
                         }
                     }
@@ -1120,6 +1074,7 @@ public sealed class HyperVPowerShellService : IHyperVService
                 if ($null -ne $ipConfig.IPv6DefaultGateway -and -not [string]::IsNullOrWhiteSpace($ipConfig.IPv6DefaultGateway.NextHop)) { $gatewayCandidates += $ipConfig.IPv6DefaultGateway.NextHop }
                 $gatewayCandidates = @($gatewayCandidates | Select-Object -Unique)
 
+                $profile = Resolve-Profile $adapter.Name $adapter.ifIndex
                 $items += [pscustomobject]@{
                     AdapterName = $adapter.Name
                     InterfaceDescription = if ($null -ne $adapter.InterfaceDescription) { $adapter.InterfaceDescription } else { 'Hyper-V Default Switch (ICS)' }
@@ -1127,7 +1082,9 @@ public sealed class HyperVPowerShellService : IHyperVService
                     Subnets = if ($prefixes.Count -gt 0) { $prefixes -join ', ' } else { '' }
                     Gateway = if ($gatewayCandidates.Count -gt 0) { $gatewayCandidates -join ', ' } else { '' }
                     DnsServers = if ($dnsServers.Count -gt 0) { $dnsServers -join ', ' } else { '' }
-                    NetworkProfileCategory = Resolve-NetworkCategory -InterfaceAlias $adapter.Name -InterfaceIndex $adapter.ifIndex
+                    InterfaceIndex = [int]$profile.InterfaceIndex
+                    NetworkProfileName = [string]$profile.Name
+                    NetworkProfileCategory = [string]$profile.NetworkCategory
                     IsDefaultSwitch = $true
                 }
 
@@ -1214,6 +1171,7 @@ public sealed class HyperVPowerShellService : IHyperVService
                     $gatewayCandidates = @($gatewayCandidates | Select-Object -Unique)
                     $dnsServers = @($dnsServers | Select-Object -Unique)
 
+                    $profile = Resolve-Profile $defaultAlias $(if ($null -ne $defaultAdapter) { $defaultAdapter.ifIndex } else { 0 })
                     $items += [pscustomobject]@{
                         AdapterName = if (-not [string]::IsNullOrWhiteSpace($defaultAlias)) { $defaultAlias } else { 'Default Switch (ICS)' }
                         InterfaceDescription = if ($null -ne $defaultAdapter -and -not [string]::IsNullOrWhiteSpace($defaultAdapter.InterfaceDescription)) { $defaultAdapter.InterfaceDescription } else { 'Hyper-V Default Switch (ICS)' }
@@ -1221,7 +1179,9 @@ public sealed class HyperVPowerShellService : IHyperVService
                         Subnets = if ($prefixes.Count -gt 0) { $prefixes -join ', ' } else { '' }
                         Gateway = if ($gatewayCandidates.Count -gt 0) { $gatewayCandidates -join ', ' } else { '' }
                         DnsServers = if ($dnsServers.Count -gt 0) { $dnsServers -join ', ' } else { '' }
-                        NetworkProfileCategory = Resolve-NetworkCategory -InterfaceAlias $defaultAlias -InterfaceIndex $(if ($null -ne $defaultAdapter) { $defaultAdapter.ifIndex } else { 0 })
+                        InterfaceIndex = [int]$profile.InterfaceIndex
+                        NetworkProfileName = [string]$profile.Name
+                        NetworkProfileCategory = [string]$profile.NetworkCategory
                         IsDefaultSwitch = $true
                     }
                 }
@@ -1239,6 +1199,8 @@ public sealed class HyperVPowerShellService : IHyperVService
             Subnets = GetString(row, "Subnets"),
             Gateway = GetString(row, "Gateway"),
             DnsServers = GetString(row, "DnsServers"),
+            InterfaceIndex = row.GetProperty("InterfaceIndex").GetInt32(),
+            NetworkProfileName = GetString(row, "NetworkProfileName"),
             NetworkProfileCategory = GetString(row, "NetworkProfileCategory"),
             IsDefaultSwitch = GetBoolean(row, "IsDefaultSwitch")
         }).ToList();
@@ -1410,11 +1372,36 @@ public sealed class HyperVPowerShellService : IHyperVService
         return InvokeNonQueryAsync(script, cancellationToken);
     }
 
+    internal static string ConsoleTarget(string? computerName)
+    {
+        var name = computerName?.Trim() ?? "";
+        var host = name.TrimEnd('.');
+        if (host is "" or "127.0.0.1" or "::1" or "[::1]" ||
+            host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+            host.Equals(Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            return "localhost";
+        if (host.StartsWith(Environment.MachineName + ".", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var domain = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().DomainName;
+                if (host.Equals($"{Environment.MachineName}.{domain}", StringComparison.OrdinalIgnoreCase))
+                    return "localhost";
+            }
+            catch (System.Net.NetworkInformation.NetworkInformationException) { }
+        }
+        return name;
+    }
+
+    // Only close a console launched for this exact host and VM by this HyperTool instance.
+    private readonly Dictionary<(string Host, string Vm), Process> _consoles = new();
+
     public Task OpenVmConnectAsync(string vmName, string computerName, bool openWithSessionEdit, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var processStartInfo = new ProcessStartInfo("vmconnect.exe")
+        computerName = ConsoleTarget(computerName);
+        var processStartInfo = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "vmconnect.exe"))
         {
             UseShellExecute = true
         };
@@ -1429,7 +1416,15 @@ public sealed class HyperVPowerShellService : IHyperVService
 
         try
         {
-            Process.Start(processStartInfo);
+            var process = Process.Start(processStartInfo);
+            if (process is not null)
+            {
+                lock (_consoles)
+                {
+                    if (_consoles.Remove((computerName, vmName), out var old)) old.Dispose();
+                    _consoles[(computerName, vmName)] = process;
+                }
+            }
             Log.Information("vmconnect started for VM {VmName} on host {ComputerName} (SessionEdit: {SessionEdit})", vmName, computerName, openWithSessionEdit);
         }
         catch (Exception ex)
@@ -1441,65 +1436,22 @@ public sealed class HyperVPowerShellService : IHyperVService
         return Task.CompletedTask;
     }
 
-    public Task ReopenVmConnectWithSessionEditAsync(string vmName, string computerName, CancellationToken cancellationToken)
+    public async Task ReopenVmConnectWithSessionEditAsync(string vmName, string computerName, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-
-        try
+        var host = ConsoleTarget(computerName);
+        Process? previous;
+        lock (_consoles) _consoles.Remove((host, vmName), out previous);
+        using (previous)
         {
-            CloseExistingVmConnectWindows(vmName, computerName);
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "Existing vmconnect windows could not be fully closed for VM {VmName}", vmName);
-        }
-
-        return OpenVmConnectAsync(vmName, computerName, openWithSessionEdit: true, cancellationToken);
-    }
-
-    private static void CloseExistingVmConnectWindows(string vmName, string computerName)
-    {
-        var titleNeedles = new[]
-        {
-            vmName?.Trim() ?? string.Empty,
-            computerName?.Trim() ?? string.Empty
-        }
-        .Where(item => !string.IsNullOrWhiteSpace(item))
-        .Distinct(StringComparer.OrdinalIgnoreCase)
-        .ToArray();
-
-        if (titleNeedles.Length == 0)
-        {
-            return;
-        }
-
-        var candidates = Process.GetProcessesByName("vmconnect");
-        foreach (var process in candidates)
-        {
-            try
+            if (previous is not null && !previous.HasExited)
             {
-                var windowTitle = process.MainWindowTitle ?? string.Empty;
-                var isMatching = titleNeedles.Any(needle => windowTitle.Contains(needle, StringComparison.OrdinalIgnoreCase));
-                if (!isMatching)
-                {
-                    continue;
-                }
-
-                if (!process.CloseMainWindow())
-                {
-                    process.Kill(entireProcessTree: false);
-                    continue;
-                }
-
-                if (!process.WaitForExit(1200))
-                {
-                    process.Kill(entireProcessTree: false);
-                }
-            }
-            catch
-            {
+                if (!previous.CloseMainWindow())
+                    throw new InvalidOperationException("Bitte die VMConnect-Konsole dieser VM manuell schließen.");
+                await previous.WaitForExitAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(4), cancellationToken);
             }
         }
+        await OpenVmConnectAsync(vmName, host, openWithSessionEdit: true, cancellationToken);
     }
 
     public async Task<(bool HasEnoughSpace, long RequiredBytes, long AvailableBytes, string TargetDrive)> CheckExportDiskSpaceAsync(
@@ -1794,13 +1746,13 @@ public sealed class HyperVPowerShellService : IHyperVService
         return [];
     }
 
-    private static async Task<string> InvokePowerShellAsync(string script, CancellationToken cancellationToken)
+    private static async Task<string> InvokePowerShellAsync(string script, CancellationToken cancellationToken, bool requireHyperVModule = true)
     {
         var wrappedScript = "$ErrorActionPreference = 'Stop'; " +
                             "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; " +
                             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
                             "$OutputEncoding = [System.Text.Encoding]::UTF8; " +
-                            $"Import-Module Hyper-V -ErrorAction Stop; {script}";
+                            (requireHyperVModule ? "Import-Module Hyper-V -ErrorAction Stop; " : "") + script;
         var processStartInfo = new ProcessStartInfo
         {
             FileName = "powershell.exe",
@@ -1817,6 +1769,7 @@ public sealed class HyperVPowerShellService : IHyperVService
         processStartInfo.StandardOutputEncoding = Encoding.UTF8;
         processStartInfo.StandardErrorEncoding = Encoding.UTF8;
 
+        WindowsSessionEnd.CheckCommandStart(cancellationToken);
         using var process = Process.Start(processStartInfo);
         if (process is null)
         {
@@ -1868,127 +1821,46 @@ public sealed class HyperVPowerShellService : IHyperVService
         return standardOutput.Trim();
     }
 
-    private static async Task InvokePowerShellElevatedNonQueryAsync(string script, CancellationToken cancellationToken, bool requireHyperVModule = true)
+    private static async Task InvokePowerShellElevatedNonQueryAsync(string script, CancellationToken cancellationToken)
     {
-        if (IsProcessElevated())
+        // No writable temporary script or result file crosses the UAC boundary.
+        var command = """
+            $ErrorActionPreference = 'Stop'
+            try {
+            """ + "\n" + script + "\n" + """
+                exit 0
+            } catch {
+                if ($_.Exception.Message -match 'Group Policy|Gruppenrichtlinie|Network List Manager Policies') { exit 4 }
+                if ($_.CategoryInfo.Category -eq 'PermissionDenied') { exit 3 }
+                exit 8
+            }
+            """;
+        var start = new ProcessStartInfo
         {
-            _ = await InvokePowerShellAsync(script, cancellationToken);
-            return;
-        }
-
-        var statusFilePath = Path.Combine(Path.GetTempPath(), $"hypertool-netprofile-{Guid.NewGuid():N}.txt");
-        var scriptFilePath = Path.Combine(Path.GetTempPath(), $"hypertool-netprofile-{Guid.NewGuid():N}.ps1");
-        var statusFilePathPs = ToPsSingleQuoted(statusFilePath);
-        var keepDiagnosticArtifacts = false;
-
-        var importHyperVModuleSnippet = requireHyperVModule
-            ? "Import-Module Hyper-V -ErrorAction Stop; "
-            : string.Empty;
-
-        var wrappedScript =
-            "$ErrorActionPreference = 'Stop'; " +
-            "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; " +
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " +
-            "$OutputEncoding = [System.Text.Encoding]::UTF8; " +
-            "$statusFilePath = " + statusFilePathPs + "; " +
-            "$statusDir = Split-Path -Parent -Path $statusFilePath; " +
-            "if (-not [string]::IsNullOrWhiteSpace($statusDir) -and -not (Test-Path -LiteralPath $statusDir)) { New-Item -Path $statusDir -ItemType Directory -Force | Out-Null }; " +
-            "try { " +
-            importHyperVModuleSnippet +
-            script + "; " +
-            "Set-Content -LiteralPath $statusFilePath -Value 'OK' -Encoding UTF8 -Force; " +
-            "} catch { " +
-            "$msg = if ($null -ne $_.Exception -and -not [string]::IsNullOrWhiteSpace($_.Exception.Message)) { $_.Exception.Message } else { ($_ | Out-String) }; " +
-            "$details = ($_ | Out-String); " +
-            "if (-not [string]::IsNullOrWhiteSpace($details)) { $msg = ($msg + ' | Details: ' + $details.Trim()) }; " +
-            "Set-Content -LiteralPath $statusFilePath -Value ('ERROR:' + $msg) -Encoding UTF8 -Force; " +
-            "exit 1; " +
-            "}";
-
-        await File.WriteAllTextAsync(scriptFilePath, wrappedScript, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken);
-
-        var args = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{scriptFilePath}\"";
-
+            FileName = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+            WorkingDirectory = Environment.SystemDirectory,
+            Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
+            UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden
+        };
         try
         {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                Arguments = args,
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden,
-                WorkingDirectory = Environment.CurrentDirectory
-            };
-
-            using var process = Process.Start(startInfo);
-            if (process is null)
-            {
-                throw new InvalidOperationException("Erhöhter PowerShell-Prozess konnte nicht gestartet werden.");
-            }
-
+            using var process = await Task.Run(() => { WindowsSessionEnd.CheckCommandStart(cancellationToken); return Process.Start(start); }, cancellationToken)
+                ?? throw new InvalidOperationException("Windows PowerShell konnte nicht gestartet werden.");
             await process.WaitForExitAsync(cancellationToken);
-
-            string? statusText = null;
-            if (File.Exists(statusFilePath))
-            {
-                statusText = await File.ReadAllTextAsync(statusFilePath, cancellationToken);
-            }
-
-            if (!string.IsNullOrWhiteSpace(statusText))
-            {
-                var trimmed = statusText.Trim();
-                if (trimmed.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase))
-                {
-                    throw new InvalidOperationException(trimmed["ERROR:".Length..].Trim());
-                }
-
-                if (trimmed.Equals("OK", StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-            }
-
             if (process.ExitCode != 0)
-            {
-                keepDiagnosticArtifacts = true;
-                throw new InvalidOperationException(
-                    $"Erhöhte Ausführung fehlgeschlagen (ExitCode={process.ExitCode}). " +
-                    $"Diagnose-Dateien: Status='{statusFilePath}', Script='{scriptFilePath}'.");
-            }
-
-            keepDiagnosticArtifacts = true;
-            throw new InvalidOperationException(
-                "Erhöhte Ausführung fehlgeschlagen (kein Status vom erhöhten Prozess empfangen). " +
-                $"Diagnose-Dateien: Status='{statusFilePath}', Script='{scriptFilePath}'.");
+                throw new InvalidOperationException(process.ExitCode switch
+                {
+                    3 => "Windows hat den Zugriff verweigert. Administratorrechte prüfen.",
+                    4 => "Eine Gruppenrichtlinie verhindert die Änderung.",
+                    5 => "Das Netzwerk hat sich geändert oder ist nicht eindeutig. Bitte die Adapter aktualisieren.",
+                    6 => "Ein Domänenprofil kann nicht manuell geändert werden.",
+                    7 => "Windows hat das neue Netzprofil nicht bestätigt. Bitte die Adapter aktualisieren.",
+                    _ => $"Windows konnte die Änderung nicht ausführen (PowerShell-Code {process.ExitCode})."
+                });
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
         {
-            throw new UnauthorizedAccessException("UAC-Abfrage wurde vom Benutzer abgebrochen.", ex);
-        }
-        finally
-        {
-            try
-            {
-                if (!keepDiagnosticArtifacts && File.Exists(statusFilePath))
-                {
-                    File.Delete(statusFilePath);
-                }
-            }
-            catch
-            {
-            }
-
-            try
-            {
-                if (!keepDiagnosticArtifacts && File.Exists(scriptFilePath))
-                {
-                    File.Delete(scriptFilePath);
-                }
-            }
-            catch
-            {
-            }
+            throw new UnauthorizedAccessException("Die Administratoranfrage wurde abgebrochen.", ex);
         }
     }
 
@@ -2016,6 +1888,7 @@ public sealed class HyperVPowerShellService : IHyperVService
         processStartInfo.StandardOutputEncoding = Encoding.UTF8;
         processStartInfo.StandardErrorEncoding = Encoding.UTF8;
 
+        WindowsSessionEnd.CheckCommandStart(cancellationToken);
         using var process = Process.Start(processStartInfo);
         if (process is null)
         {

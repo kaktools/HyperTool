@@ -9,7 +9,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -539,7 +538,7 @@ public partial class MainViewModel : ViewModelBase
     private readonly object _startupReadCacheSync = new();
     private StartupReadCacheSnapshot? _startupReadCacheSnapshot;
     private string _startupReadCacheVmFingerprint = string.Empty;
-    private readonly Dictionary<string, (DateTimeOffset CachedAtUtc, IReadOnlyList<HyperVVmNetworkAdapterInfo> Adapters)> _vmNetworkAdaptersRuntimeCacheByVmName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset CachedAtUtc, IReadOnlyList<HyperVVmNetworkAdapterInfo> Adapters)> _vmNetworkAdaptersRuntimeCacheByVmName = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _vmNetworkLiveRefreshSync = new();
     private readonly HashSet<string> _vmNetworkLiveRefreshPendingByVmName = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> _vmNetworkLiveRefreshLastStartedByVmName = new(StringComparer.OrdinalIgnoreCase);
@@ -746,7 +745,12 @@ public partial class MainViewModel : ViewModelBase
         ImportVmCommand = new AsyncRelayCommand(ImportVmAsync, () => !IsBusy);
 
         LoadSwitchesCommand = new AsyncRelayCommand(() => RefreshSwitchesAsync(), () => !IsBusy);
-        RefreshSwitchesCommand = new AsyncRelayCommand(() => RefreshSwitchesAsync(), () => !IsBusy);
+        RefreshSwitchesCommand = new AsyncRelayCommand(async () =>
+        {
+            var vmName = SelectedVm?.Name;
+            await Task.WhenAll(RefreshSwitchesAsync(), RefreshHostNetworkProfileAsync(),
+                string.IsNullOrWhiteSpace(vmName) ? Task.CompletedTask : RefreshNetworkAfterChangeAsync(vmName));
+        }, () => !IsBusy);
         ConnectSelectedSwitchCommand = new AsyncRelayCommand(ConnectSelectedSwitchAsync, () => !IsBusy && SelectedVm is not null && SelectedVmNetworkAdapter is not null && SelectedSwitch is not null && AreSwitchesLoaded);
         DisconnectSwitchCommand = new AsyncRelayCommand(DisconnectSwitchAsync, () => !IsBusy && SelectedVm is not null && SelectedVmNetworkAdapter is not null);
         ConnectAdapterToSwitchByKeyCommand = new AsyncRelayCommand<string>(ConnectAdapterToSwitchByKeyAsync, _ => !IsBusy && SelectedVm is not null && AreSwitchesLoaded);
@@ -1610,8 +1614,7 @@ public partial class MainViewModel : ViewModelBase
                 AvailableSwitches.Count);
 
             // Secondary startup data can complete afterward.
-            await RefreshHostNetworkProfileAsync();
-            await WarmHostNetworkAdapterCacheAsync();
+            await Task.WhenAll(RefreshHostNetworkProfileAsync(), WarmHostNetworkAdapterCacheAsync());
             await RefreshVmStatusAsync();
             await LoadCheckpointsAsync();
             LogHostDebug("host.startup.refresh.final.done");
@@ -1663,10 +1666,12 @@ public partial class MainViewModel : ViewModelBase
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCancellation.Token);
                 timeoutCts.CancelAfter(VmNetworkAdapterWarmupTimeout);
 
+                var generation = _networkGeneration.GetValueOrDefault(vmName);
                 IReadOnlyList<HyperVVmNetworkAdapterInfo> adapters;
                 try
                 {
                     adapters = await _hyperVService.GetVmNetworkAdaptersAsync(vmName, timeoutCts.Token);
+                    if (generation != _networkGeneration.GetValueOrDefault(vmName)) continue;
                 }
                 catch (OperationCanceledException)
                 {
@@ -2624,6 +2629,7 @@ public partial class MainViewModel : ViewModelBase
         async Task refreshAction(CancellationToken token)
         {
             var switches = await _hyperVService.GetVmSwitchesAsync(token);
+            CacheGuestSwitches(switches);
             LogHostDebug("host.switches.refresh.result SwitchCount={SwitchCount}", switches.Count);
 
             AvailableSwitches.Clear();
@@ -2693,7 +2699,8 @@ public partial class MainViewModel : ViewModelBase
 
         HostNetworkProfileDisplayText = HostNetworkProfileCategory switch
         {
-            "Public" => "Host-Netzprofil: Öffentlich (Default Switch oft problematisch)",
+            "Public" => "Host-Netzprofil: Öffentlich",
+            "Mixed" => "Host-Netzprofile: Gemischt",
             "DomainAuthenticated" => "Host-Netzprofil: Domäne",
             "Private" => "Host-Netzprofil: Privat",
             _ => "Host-Netzprofil: Unbekannt"
@@ -2712,6 +2719,7 @@ public partial class MainViewModel : ViewModelBase
             "Public" => "Public",
             "Private" => "Private",
             "DomainAuthenticated" => "DomainAuthenticated",
+            "Mixed" => "Mixed",
             _ => "Unknown"
         };
     }
@@ -4480,43 +4488,19 @@ public partial class MainViewModel : ViewModelBase
                 return;
             }
 
-            var adaptersTask = _hyperVService.GetVmNetworkAdaptersAsync(selectedVmName, _lifetimeCancellation.Token);
-            var foregroundTimeoutTask = Task.Delay(TimeSpan.FromSeconds(4), _lifetimeCancellation.Token);
-            var completedTask = await Task.WhenAny(adaptersTask, foregroundTimeoutTask);
-
-            if (completedTask != adaptersTask)
+            if (TryMarkVmNetworkLiveRefreshPending(selectedVmName, force: true))
             {
-                NetworkSwitchStatusHint = "Netzwerkdaten werden im Hintergrund geladen...";
-                LogHostDebug("host.vmnet.ensure.timeout.background VmName={VmName}", selectedVmName);
-
-                if (TryMarkVmNetworkLiveRefreshPending(selectedVmName, force: true))
-                {
-                    _ = RefreshSelectedVmNetworkSelectionFromLiveAsync(
-                        selectedVmName,
-                        previouslySelectedAdapterName,
-                        showNotificationOnMissingSwitch);
-                }
-
-                return;
+                var refresh = RefreshSelectedVmNetworkSelectionFromLiveAsync(
+                    selectedVmName, previouslySelectedAdapterName, showNotificationOnMissingSwitch);
+                if (await Task.WhenAny(refresh, Task.Delay(4000, _lifetimeCancellation.Token)) != refresh
+                    && SelectedVm?.Name == selectedVmName)
+                    NetworkSwitchStatusHint = "Netzwerkdaten werden im Hintergrund geladen …";
             }
-
-            var adapters = await adaptersTask;
-
-            if (SelectedVm is null || !string.Equals(SelectedVm.Name, selectedVmName, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-
-            var normalizedAdapters = NormalizeVmNetworkAdapters(adapters);
-            UpdateVmNetworkAdapterRuntimeCache(selectedVmName, normalizedAdapters);
-            UpdateStartupReadCache(vmNetworkAdaptersVmName: selectedVmName, vmNetworkAdapters: normalizedAdapters);
-            ApplyVmNetworkAdaptersToSelection(selectedVmName, normalizedAdapters, previouslySelectedAdapterName, showNotificationOnMissingSwitch);
-            LogHostDebug("host.vmnet.ensure.live-applied VmName={VmName}; AdapterCount={AdapterCount}", selectedVmName, normalizedAdapters.Count);
         }
         catch (Exception ex)
         {
-            Log.Warning(ex, "Netzwerkkarten für VM {VmName} konnten nicht gelesen werden.", SelectedVm.Name);
-            LogHostDebug("host.vmnet.ensure.failed VmName={VmName}; Message={Message}", SelectedVm.Name, ex.Message);
+            Log.Warning(ex, "Netzwerkkarten für VM {VmName} konnten nicht gelesen werden.", SelectedVm?.Name);
+            LogHostDebug("host.vmnet.ensure.failed VmName={VmName}; Message={Message}", SelectedVm?.Name, ex.Message);
         }
     }
 
@@ -4525,10 +4509,12 @@ public partial class MainViewModel : ViewModelBase
         string? previouslySelectedAdapterName,
         bool showNotificationOnMissingSwitch)
     {
+        var generation = _networkGeneration.GetValueOrDefault(selectedVmName);
         LogHostDebug("host.vmnet.live-refresh.begin VmName={VmName}", selectedVmName);
         try
         {
             var adapters = await _hyperVService.GetVmNetworkAdaptersAsync(selectedVmName, _lifetimeCancellation.Token);
+            if (generation != _networkGeneration.GetValueOrDefault(selectedVmName)) return;
 
             if (SelectedVm is null || !string.Equals(SelectedVm.Name, selectedVmName, StringComparison.OrdinalIgnoreCase))
             {
@@ -4550,7 +4536,7 @@ public partial class MainViewModel : ViewModelBase
         }
         finally
         {
-            UnmarkVmNetworkLiveRefreshPending(selectedVmName);
+            if (generation == _networkGeneration.GetValueOrDefault(selectedVmName)) UnmarkVmNetworkLiveRefreshPending(selectedVmName);
             LogHostDebug("host.vmnet.live-refresh.end VmName={VmName}", selectedVmName);
         }
     }
@@ -4914,35 +4900,13 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
-        await ExecuteBusyActionAsync("VM-Netzwerk wird verbunden...", async token =>
-        {
-            await _hyperVService.ConnectVmNetworkAdapterAsync(SelectedVm.Name, SelectedSwitch.Name, SelectedVmNetworkAdapter.Name, token);
-            AddNotification($"'{SelectedVm.Name}' Adapter '{GetAdapterDisplayName(SelectedVmNetworkAdapter)}' mit '{SelectedSwitch.Name}' verbunden.", "Success");
-
-            if (ShouldAutoRestartHnsAfterConnect(SelectedSwitch.Name))
-            {
-                var hnsResult = await _hnsService.RestartHnsElevatedAsync(token);
-                AddNotification(
-                    hnsResult.Success ? hnsResult.Message : $"HNS Neustart fehlgeschlagen: {hnsResult.Message}",
-                    hnsResult.Success ? "Success" : "Error");
-            }
-        });
-        await RefreshVmStatusByNameAsync(SelectedVm.Name);
+        await ChangeSwitchAsync(SelectedVm.Name, SelectedVmNetworkAdapter.Name, SelectedSwitch.Name);
     }
 
     private async Task DisconnectSwitchAsync()
     {
-        if (SelectedVm is null || SelectedVmNetworkAdapter is null)
-        {
-            return;
-        }
-
-        await ExecuteBusyActionAsync("VM-Netzwerk wird getrennt...", async token =>
-        {
-            await _hyperVService.DisconnectVmNetworkAdapterAsync(SelectedVm.Name, SelectedVmNetworkAdapter.Name, token);
-            AddNotification($"Netzwerkkarte '{GetAdapterDisplayName(SelectedVmNetworkAdapter)}' von '{SelectedVm.Name}' getrennt.", "Warning");
-        });
-        await RefreshVmStatusByNameAsync(SelectedVm.Name);
+        if (SelectedVm is null || SelectedVmNetworkAdapter is null) return;
+        await ChangeSwitchAsync(SelectedVm.Name, SelectedVmNetworkAdapter.Name, null);
     }
 
     private async Task ConnectAdapterToSwitchByKeyAsync(string? adapterSwitchKey)
@@ -4996,6 +4960,7 @@ public partial class MainViewModel : ViewModelBase
 
     private bool ShouldAutoRestartHnsAfterConnect(string connectedSwitch)
     {
+        if (!HnsEnabled) return false;
         if (HnsAutoRestartAfterAnyConnect)
         {
             return true;
@@ -5775,7 +5740,8 @@ public partial class MainViewModel : ViewModelBase
 
         try
         {
-            var adapters = await _hyperVService.GetVmNetworkAdaptersAsync(vm.Name, _lifetimeCancellation.Token);
+            var adapters = TryGetFreshVmNetworkAdapterRuntimeCache(vm.Name, out var cached)
+                ? cached : await _hyperVService.GetVmNetworkAdaptersAsync(vm.Name, _lifetimeCancellation.Token);
 
             if (SelectedVmForConfig is null || !string.Equals(SelectedVmForConfig.Name, vm.Name, StringComparison.OrdinalIgnoreCase))
             {
@@ -5878,7 +5844,7 @@ public partial class MainViewModel : ViewModelBase
             new()
             {
                 AdapterName = string.Empty,
-                DisplayName = "Alle Adapter (Standard)"
+                DisplayName = "Automatisch bei einer Netzwerkkarte"
             }
         };
 
@@ -5933,8 +5899,8 @@ public partial class MainViewModel : ViewModelBase
         });
 
         NewVmAdapterName = string.Empty;
+        await RefreshNetworkAfterChangeAsync(vmName);
         await LoadVmAdaptersForConfigAsync(SelectedVmForConfig);
-        await RefreshVmStatusAsync();
         NotifyTrayStateChanged();
     }
 
@@ -6017,14 +5983,14 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
+        var vmName = SelectedVm.Name;
         await ExecuteBusyActionAsync($"Adapter '{normalizedAdapter}' wird erstellt...", async token =>
         {
-            await _hyperVService.AddVmNetworkAdapterAsync(SelectedVm.Name, normalizedAdapter, switchName, token);
+            await _hyperVService.AddVmNetworkAdapterAsync(vmName, normalizedAdapter, switchName, token);
             AddNotification($"Adapter '{normalizedAdapter}' wurde erstellt.", "Success");
         });
 
-        await RefreshVmStatusAsync();
-        await EnsureSelectedVmNetworkSelectionAsync(showNotificationOnMissingSwitch: false);
+        await RefreshNetworkAfterChangeAsync(vmName);
         await LoadVmAdaptersForConfigAsync(SelectedVmForConfig ?? SelectedVm);
     }
 
@@ -6043,6 +6009,7 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
+        var vmName = SelectedVm.Name;
         var renameTarget = (newAdapterName ?? string.Empty).Trim();
 
         await ExecuteBusyActionAsync($"Adapter '{currentName}' wird aktualisiert...", async token =>
@@ -6050,19 +6017,19 @@ public partial class MainViewModel : ViewModelBase
             if (!string.IsNullOrWhiteSpace(renameTarget)
                 && !string.Equals(currentName, renameTarget, StringComparison.OrdinalIgnoreCase))
             {
-                await _hyperVService.RenameVmNetworkAdapterAsync(SelectedVm.Name, currentName, renameTarget, token);
+                await _hyperVService.RenameVmNetworkAdapterAsync(vmName, currentName, renameTarget, token);
                 currentName = renameTarget;
             }
 
             if (disconnect)
             {
-                await _hyperVService.DisconnectVmNetworkAdapterAsync(SelectedVm.Name, currentName, token);
+                await _hyperVService.DisconnectVmNetworkAdapterAsync(vmName, currentName, token);
             }
             else if (!string.IsNullOrWhiteSpace(targetSwitchName))
             {
-                await _hyperVService.ConnectVmNetworkAdapterAsync(SelectedVm.Name, targetSwitchName.Trim(), currentName, token);
+                var changed = await _hyperVService.ConnectVmNetworkAdapterAsync(vmName, targetSwitchName.Trim(), currentName, token);
 
-                if (ShouldAutoRestartHnsAfterConnect(targetSwitchName.Trim()))
+                if (changed && ShouldAutoRestartHnsAfterConnect(targetSwitchName.Trim()))
                 {
                     var hnsResult = await _hnsService.RestartHnsElevatedAsync(token);
                     AddNotification(
@@ -6074,8 +6041,7 @@ public partial class MainViewModel : ViewModelBase
             AddNotification($"Adapter '{currentName}' wurde aktualisiert.", "Success");
         });
 
-        await RefreshVmStatusAsync();
-        await EnsureSelectedVmNetworkSelectionAsync(showNotificationOnMissingSwitch: false);
+        await RefreshNetworkAfterChangeAsync(vmName);
         await LoadVmAdaptersForConfigAsync(SelectedVmForConfig ?? SelectedVm);
     }
 
@@ -6094,14 +6060,14 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
+        var vmName = SelectedVm.Name;
         await ExecuteBusyActionAsync($"Adapter '{normalizedAdapter}' wird gelöscht...", async token =>
         {
-            await _hyperVService.RemoveVmNetworkAdapterAsync(SelectedVm.Name, normalizedAdapter, token);
+            await _hyperVService.RemoveVmNetworkAdapterAsync(vmName, normalizedAdapter, token);
             AddNotification($"Adapter '{normalizedAdapter}' wurde gelöscht.", "Success");
         });
 
-        await RefreshVmStatusAsync();
-        await EnsureSelectedVmNetworkSelectionAsync(showNotificationOnMissingSwitch: false);
+        await RefreshNetworkAfterChangeAsync(vmName);
         await LoadVmAdaptersForConfigAsync(SelectedVmForConfig ?? SelectedVm);
     }
 
@@ -7806,26 +7772,9 @@ public partial class MainViewModel : ViewModelBase
                 };
             }
 
-            var adapters = await _hyperVService.GetVmNetworkAdaptersAsync(resolution.VmName, cancellationToken);
-            var targetAdapter = adapters.FirstOrDefault(adapter =>
-                string.Equals((adapter.Name ?? string.Empty).Trim(), adapterName, StringComparison.OrdinalIgnoreCase));
-            if (targetAdapter is null)
-            {
-                return new GuestVmNetworkSwitchCommandResult
-                {
-                    Success = false,
-                    VmName = resolution.VmName,
-                    VmId = resolution.VmId,
-                    AdapterName = adapterName,
-                    SwitchName = switchName,
-                    ErrorCode = "adapter_not_found",
-                    Message = $"Adapter '{adapterName}' wurde auf VM '{resolution.VmName}' nicht gefunden."
-                };
-            }
+            var changed = await _hyperVService.ConnectVmNetworkAdapterAsync(resolution.VmName, switchName, adapterName, cancellationToken);
 
-            await _hyperVService.ConnectVmNetworkAdapterAsync(resolution.VmName, switchName, targetAdapter.Name, cancellationToken);
-
-            if (ShouldAutoRestartHnsAfterConnect(switchName))
+            if (changed && ShouldAutoRestartHnsAfterConnect(switchName))
             {
                 try
                 {
@@ -7850,22 +7799,7 @@ public partial class MainViewModel : ViewModelBase
                 string.IsNullOrWhiteSpace(guestComputerName) ? "unknown" : guestComputerName,
                 string.IsNullOrWhiteSpace(sourceVmId) ? "unknown" : sourceVmId);
 
-            // Keep host UI state consistent after guest-triggered switch changes.
-            // This refresh updates the selected VM network/adapters menu in addition to tray/status chips.
-            try
-            {
-                await RefreshVmStatusByNameAsync(resolution.VmName);
-                NotifyTrayStateChanged();
-            }
-            catch (Exception ex)
-            {
-                Log.Debug(ex,
-                    "Guest-initiated VM switch post-refresh failed. VmName={VmName}; AdapterName={AdapterName}; SwitchName={SwitchName}",
-                    resolution.VmName,
-                    adapterName,
-                    switchName);
-            }
-
+            // The socket listener schedules the targeted UI refresh on the dispatcher.
             return new GuestVmNetworkSwitchCommandResult
             {
                 Success = true,
@@ -8120,6 +8054,11 @@ public partial class MainViewModel : ViewModelBase
         }
 
         var switches = await _hyperVService.GetVmSwitchesAsync(cancellationToken);
+        return CacheGuestSwitches(switches);
+    }
+
+    private IReadOnlyList<HostVmSwitchInfo> CacheGuestSwitches(IReadOnlyList<HyperVSwitchInfo> switches)
+    {
         var normalizedSwitches = switches
             .Select(vmSwitch => new HostVmSwitchInfo
             {
@@ -8338,61 +8277,19 @@ public partial class MainViewModel : ViewModelBase
                 .ToList();
         }
 
-        if (TryGetStartupCachedVmNetworkAdapters(normalizedVmName, out var cachedStartupAdapters))
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var live = await _hyperVService.GetVmNetworkAdaptersAsync(normalizedVmName, _lifetimeCancellation.Token);
-                    var normalizedLive = NormalizeVmNetworkAdapters(live);
-                    UpdateVmNetworkAdapterRuntimeCache(normalizedVmName, normalizedLive);
-                    UpdateStartupReadCache(vmNetworkAdaptersVmName: normalizedVmName, vmNetworkAdapters: normalizedLive);
-                }
-                catch
-                {
-                }
-            });
-
-            return cachedStartupAdapters
-                .Select(adapter => new HyperVVmNetworkAdapterInfo
-                {
-                    Name = adapter.Name,
-                    SwitchName = adapter.SwitchName,
-                    MacAddress = adapter.MacAddress,
-                    IpAddresses = [.. adapter.IpAddresses],
-                    Ipv4Address = adapter.Ipv4Address,
-                    Ipv4SubnetMask = adapter.Ipv4SubnetMask,
-                    Ipv4Gateway = adapter.Ipv4Gateway,
-                    GuestComputerName = adapter.GuestComputerName
-                })
-                .ToList();
-        }
-
         try
         {
-            var adapters = await _hyperVService.GetVmNetworkAdaptersAsync(normalizedVmName, CancellationToken.None);
+            var generation = _networkGeneration.GetValueOrDefault(normalizedVmName);
+            var adapters = await _hyperVService.GetVmNetworkAdaptersAsync(normalizedVmName, _lifetimeCancellation.Token);
+            if (generation != _networkGeneration.GetValueOrDefault(normalizedVmName)) return [];
             var normalized = NormalizeVmNetworkAdapters(adapters);
             UpdateVmNetworkAdapterRuntimeCache(normalizedVmName, normalized);
             UpdateStartupReadCache(vmNetworkAdaptersVmName: normalizedVmName, vmNetworkAdapters: normalized);
-
-            return normalized
-                .Select(adapter => new HyperVVmNetworkAdapterInfo
-                {
-                    Name = adapter.Name,
-                    SwitchName = adapter.SwitchName,
-                    MacAddress = adapter.MacAddress,
-                    IpAddresses = [.. adapter.IpAddresses],
-                    Ipv4Address = adapter.Ipv4Address,
-                    Ipv4SubnetMask = adapter.Ipv4SubnetMask,
-                    Ipv4Gateway = adapter.Ipv4Gateway,
-                    GuestComputerName = adapter.GuestComputerName
-                })
-                .ToList();
+            return normalized.Select(CloneVmNetworkAdapterInfo).ToArray();
         }
         catch (Exception ex)
         {
-            Log.Warning(ex, "Konnte Netzwerkadapter für Tray-Control-Center nicht laden: {VmName}", normalizedVmName);
+            Log.Debug(ex, "Tray network refresh failed for {VmName}", normalizedVmName);
             return [];
         }
     }
@@ -8402,172 +8299,75 @@ public partial class MainViewModel : ViewModelBase
         return ConnectVmSwitchFromTrayAsync(vmName, switchName, null);
     }
 
-    public async Task ConnectVmSwitchFromTrayAsync(string vmName, string switchName, string? adapterName)
+    public Task ConnectVmSwitchFromTrayAsync(string vmName, string switchName, string? adapterName)
+        => ChangeSwitchAsync(vmName, ResolveTrayAdapter(vmName, adapterName), switchName);
+
+    public Task DisconnectVmSwitchFromTrayAsync(string vmName)
+        => ChangeSwitchAsync(vmName, ResolveTrayAdapter(vmName, null), null);
+
+    private string? ResolveTrayAdapter(string vmName, string? requested)
+        => !string.IsNullOrWhiteSpace(requested) ? requested.Trim()
+            : AvailableVms.FirstOrDefault(vm => string.Equals(vm.Name, vmName, StringComparison.OrdinalIgnoreCase))?.TrayAdapterName?.Trim();
+
+    private async Task ChangeSwitchAsync(string vmName, string? adapterName, string? switchName)
     {
-        await ExecuteBusyActionAsync($"'{vmName}' wird mit '{switchName}' verbunden...", async token =>
+        await ExecuteBusyActionAsync($"Netzwerk von „{vmName}“ wird aktualisiert …", async token =>
         {
-            string? trayAdapterName = null;
-            var vmConfig = AvailableVms.FirstOrDefault(vm => string.Equals(vm.Name, vmName, StringComparison.OrdinalIgnoreCase));
-            var configuredAdapterName = vmConfig?.TrayAdapterName?.Trim();
-            var requestedAdapterName = adapterName?.Trim();
-
-            IReadOnlyList<HyperVVmNetworkAdapterInfo>? adapters = null;
-
-            if (!string.IsNullOrWhiteSpace(requestedAdapterName)
-                || !string.IsNullOrWhiteSpace(configuredAdapterName))
+            var label = string.IsNullOrWhiteSpace(adapterName) ? vmName : $"{vmName} · {adapterName}";
+            if (switchName is null)
             {
-                adapters = await _hyperVService.GetVmNetworkAdaptersAsync(vmName, token);
+                await _hyperVService.DisconnectVmNetworkAdapterAsync(vmName, adapterName, token);
+                AddNotification($"{label} getrennt.", "Info");
+                return;
             }
 
-            if (!string.IsNullOrWhiteSpace(requestedAdapterName))
+            var changed = await _hyperVService.ConnectVmNetworkAdapterAsync(vmName, switchName, adapterName, token);
+            AddNotification($"{label} mit „{switchName}“ verbunden.", "Success");
+            if (changed && ShouldAutoRestartHnsAfterConnect(switchName))
             {
-                var requestedExists = adapters?.Any(adapter =>
-                    string.Equals(adapter.Name, requestedAdapterName, StringComparison.OrdinalIgnoreCase)) == true;
-
-                if (requestedExists)
-                {
-                    trayAdapterName = requestedAdapterName;
-                }
-                else
-                {
-                    AddNotification($"Gewählter Adapter '{requestedAdapterName}' für '{vmName}' wurde nicht gefunden. Fallback auf Standard-Verhalten.", "Warning");
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(trayAdapterName)
-                && !string.IsNullOrWhiteSpace(configuredAdapterName))
-            {
-                var exists = adapters?.Any(adapter => string.Equals(adapter.Name, configuredAdapterName, StringComparison.OrdinalIgnoreCase)) == true;
-
-                if (exists)
-                {
-                    trayAdapterName = configuredAdapterName;
-                }
-                else
-                {
-                    AddNotification($"Konfigurierter Tray-Adapter '{configuredAdapterName}' für '{vmName}' wurde nicht gefunden. Fallback auf Standard-Verhalten.", "Warning");
-                }
-            }
-
-            await _hyperVService.ConnectVmNetworkAdapterAsync(vmName, switchName, trayAdapterName, token);
-            ApplyTraySwitchSelectionLocally(vmName, switchName, trayAdapterName, adapters);
-
-            if (string.IsNullOrWhiteSpace(trayAdapterName))
-            {
-                AddNotification($"'{vmName}' mit '{switchName}' verbunden.", "Success");
-            }
-            else
-            {
-                AddNotification($"'{vmName}' Adapter '{trayAdapterName}' mit '{switchName}' verbunden.", "Success");
-            }
-
-            if (ShouldAutoRestartHnsAfterConnect(switchName))
-            {
-                var hnsResult = await _hnsService.RestartHnsElevatedAsync(token);
-                AddNotification(
-                    hnsResult.Success ? hnsResult.Message : $"HNS Neustart fehlgeschlagen: {hnsResult.Message}",
-                    hnsResult.Success ? "Success" : "Error");
+                var result = await _hnsService.RestartHnsElevatedAsync(token);
+                AddNotification(result.Message, result.Success ? "Success" : "Error");
             }
         });
-
-        await RefreshVmStatusByNameAsync(vmName);
+        await RefreshNetworkAfterChangeAsync(vmName);
     }
 
-    private void ApplyTraySwitchSelectionLocally(string vmName, string switchName, string? adapterName, IReadOnlyList<HyperVVmNetworkAdapterInfo>? knownAdapters = null)
+    public async Task RefreshNetworkAfterChangeAsync(string vmName)
     {
-        if (string.IsNullOrWhiteSpace(vmName) || string.IsNullOrWhiteSpace(switchName))
+        InvalidateVmNetworkAdapterRuntimeCache(vmName);
+        if (string.Equals(SelectedVm?.Name, vmName, StringComparison.OrdinalIgnoreCase))
         {
+            if (TryMarkVmNetworkLiveRefreshPending(vmName, force: true))
+                await RefreshSelectedVmNetworkSelectionFromLiveAsync(vmName, SelectedVmNetworkAdapter?.Name, false);
             return;
         }
 
-        var normalizedVmName = vmName.Trim();
-        var normalizedSwitchName = NormalizeSwitchDisplayName(switchName);
-        var normalizedAdapterName = (adapterName ?? string.Empty).Trim();
-
-        if (string.IsNullOrWhiteSpace(normalizedAdapterName) && knownAdapters?.Count == 1)
+        var generation = _networkGeneration.GetValueOrDefault(vmName);
+        try
         {
-            normalizedAdapterName = (knownAdapters[0].Name ?? string.Empty).Trim();
-        }
-
-        var vmEntry = AvailableVms.FirstOrDefault(vm =>
-            string.Equals(vm.Name, normalizedVmName, StringComparison.OrdinalIgnoreCase));
-        if (vmEntry is not null)
-        {
-            vmEntry.RuntimeSwitchName = normalizedSwitchName;
-        }
-
-        if (SelectedVm is null || !string.Equals(SelectedVm.Name, normalizedVmName, StringComparison.OrdinalIgnoreCase))
-        {
+            var adapters = await _hyperVService.GetVmNetworkAdaptersAsync(vmName, _lifetimeCancellation.Token);
+            if (generation != _networkGeneration.GetValueOrDefault(vmName)) return;
+            var normalized = NormalizeVmNetworkAdapters(adapters);
+            UpdateVmNetworkAdapterRuntimeCache(vmName, normalized);
+            UpdateStartupReadCache(vmNetworkAdaptersVmName: vmName, vmNetworkAdapters: normalized);
+            var entry = AvailableVms.FirstOrDefault(vm => string.Equals(vm.Name, vmName, StringComparison.OrdinalIgnoreCase));
+            if (entry is not null)
+                entry.RuntimeSwitchName = NormalizeSwitchDisplayName(normalized.FirstOrDefault()?.SwitchName);
+            ApplyVmNetworkAdaptersToSelection(vmName, normalized, SelectedVmNetworkAdapter?.Name, false);
             NotifyTrayStateChanged();
-            return;
         }
-
-        if (string.IsNullOrWhiteSpace(normalizedAdapterName) && AvailableVmNetworkAdapters.Count == 1)
-        {
-            normalizedAdapterName = (AvailableVmNetworkAdapters[0].Name ?? string.Empty).Trim();
-        }
-
-        if (!string.IsNullOrWhiteSpace(normalizedAdapterName))
-        {
-            var matchingAdapter = AvailableVmNetworkAdapters.FirstOrDefault(adapter =>
-                string.Equals(adapter.Name, normalizedAdapterName, StringComparison.OrdinalIgnoreCase));
-            if (matchingAdapter is not null)
-            {
-                matchingAdapter.SwitchName = normalizedSwitchName;
-                if (SelectedVmNetworkAdapter is null
-                    || string.Equals(SelectedVmNetworkAdapter.Name, matchingAdapter.Name, StringComparison.OrdinalIgnoreCase))
-                {
-                    SelectedVmNetworkAdapter = matchingAdapter;
-                }
-            }
-        }
-
-        SelectedVmCurrentSwitch = normalizedSwitchName;
-        OnPropertyChanged(nameof(SelectedVmAdapterSwitchDisplay));
-        SyncSelectedSwitchWithCurrentVm(showNotificationOnMissingSwitch: false);
-        NotifyTrayStateChanged();
+        catch (Exception ex) { Log.Warning(ex, "Netzwerkstatus für {VmName} konnte nicht aktualisiert werden.", vmName); }
     }
 
-    public async Task DisconnectVmSwitchFromTrayAsync(string vmName)
+    public async Task<IReadOnlyList<HostNetworkAdapterInfo>> GetHostNetworkAdaptersWithUplinkAsync(bool forceRefresh = false)
     {
-        await ExecuteBusyActionAsync($"'{vmName}' wird vom Switch getrennt...", async token =>
+        if (forceRefresh)
         {
-            string? trayAdapterName = null;
-            var vmConfig = AvailableVms.FirstOrDefault(vm => string.Equals(vm.Name, vmName, StringComparison.OrdinalIgnoreCase));
-            var configuredAdapterName = vmConfig?.TrayAdapterName?.Trim();
-
-            if (!string.IsNullOrWhiteSpace(configuredAdapterName))
-            {
-                var adapters = await _hyperVService.GetVmNetworkAdaptersAsync(vmName, token);
-                var exists = adapters.Any(adapter => string.Equals(adapter.Name, configuredAdapterName, StringComparison.OrdinalIgnoreCase));
-
-                if (exists)
-                {
-                    trayAdapterName = configuredAdapterName;
-                }
-                else
-                {
-                    AddNotification($"Konfigurierter Tray-Adapter '{configuredAdapterName}' für '{vmName}' wurde nicht gefunden. Fallback auf Standard-Verhalten.", "Warning");
-                }
-            }
-
-            await _hyperVService.DisconnectVmNetworkAdapterAsync(vmName, trayAdapterName, token);
-
-            if (string.IsNullOrWhiteSpace(trayAdapterName))
-            {
-                AddNotification($"'{vmName}' vom Switch getrennt.", "Success");
-            }
-            else
-            {
-                AddNotification($"'{vmName}' Adapter '{trayAdapterName}' vom Switch getrennt.", "Success");
-            }
-        });
-
-        await RefreshVmStatusByNameAsync(vmName);
-    }
-
-    public async Task<IReadOnlyList<HostNetworkAdapterInfo>> GetHostNetworkAdaptersWithUplinkAsync()
-    {
+            var live = await ReadHostAdaptersAsync();
+            var categories = live.Select(a => a.NetworkProfileCategory).Where(c => !string.IsNullOrWhiteSpace(c)).Distinct().ToArray();
+            ApplyHostNetworkProfileCategory(categories.Length > 1 ? "Mixed" : categories.FirstOrDefault());
+            return live;
+        }
         if (TryReadStartupReadCache(out var cachedSnapshot)
             && DateTimeOffset.UtcNow - cachedSnapshot.CapturedAtUtc <= StartupReadCacheMaxAge
             && cachedSnapshot.HostNetworkAdapters.Count > 0)
@@ -8587,13 +8387,7 @@ public partial class MainViewModel : ViewModelBase
 
         await ExecuteBusyActionAsync("Host-Netzwerkdaten werden geladen...", async token =>
         {
-            var result = await _hyperVService.GetHostNetworkAdaptersWithUplinkAsync(token);
-            adapters = result
-                .OrderByDescending(item => !string.IsNullOrWhiteSpace(item.Gateway))
-                .ThenBy(item => item.AdapterName, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            UpdateStartupReadCache(hostNetworkAdapters: adapters);
+            adapters = await ReadHostAdaptersAsync();
         }, showNotificationOnErrorOnly: true);
 
         if (adapters.Length == 0)
@@ -8606,17 +8400,29 @@ public partial class MainViewModel : ViewModelBase
         return adapters;
     }
 
+    private Task<HostNetworkAdapterInfo[]>? _hostAdaptersRead;
+
+    private async Task<HostNetworkAdapterInfo[]> ReadHostAdaptersAsync()
+    {
+        if (_hostAdaptersRead is { IsCompleted: false } current) return await current;
+        return await (_hostAdaptersRead = ReadLiveAsync());
+
+        async Task<HostNetworkAdapterInfo[]> ReadLiveAsync()
+        {
+            var result = await _hyperVService.GetHostNetworkAdaptersWithUplinkAsync(_lifetimeCancellation.Token);
+            var ordered = result.OrderByDescending(item => !string.IsNullOrEmpty(item.NetworkProfileCategory))
+                .ThenByDescending(item => !string.IsNullOrWhiteSpace(item.Gateway))
+                .ThenBy(item => item.AdapterName, StringComparer.OrdinalIgnoreCase).ToArray();
+            UpdateStartupReadCache(hostNetworkAdapters: ordered);
+            return ordered;
+        }
+    }
+
     private async Task WarmHostNetworkAdapterCacheAsync()
     {
         try
         {
-            var result = await _hyperVService.GetHostNetworkAdaptersWithUplinkAsync(_lifetimeCancellation.Token);
-            var ordered = result
-                .OrderByDescending(item => !string.IsNullOrWhiteSpace(item.Gateway))
-                .ThenBy(item => item.AdapterName, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            UpdateStartupReadCache(hostNetworkAdapters: ordered);
+            await ReadHostAdaptersAsync();
         }
         catch (OperationCanceledException)
         {
@@ -8841,53 +8647,32 @@ public partial class MainViewModel : ViewModelBase
         return builder.ToString();
     }
 
-    public async Task<bool> SetHostNetworkProfileCategoryAsync(string? adapterName, string category)
+    public Task<bool> GetEnhancedSessionPolicyAsync() =>
+        _hyperVService.GetEnhancedSessionPolicyAsync(_lifetimeCancellation.Token);
+
+    public Task SetEnhancedSessionPolicyAsync(bool enabled) =>
+        _hyperVService.SetEnhancedSessionPolicyAsync(enabled, _lifetimeCancellation.Token);
+
+    public async Task<bool> SetHostNetworkProfileCategoryAsync(HostNetworkAdapterInfo adapter, string category)
     {
-        if (string.IsNullOrWhiteSpace(category))
+        if (IsBusy) throw new InvalidOperationException("Bitte den laufenden Vorgang abwarten.");
+        try
         {
-            AddNotification("Netzprofil konnte nicht gesetzt werden: Kategorie fehlt.", "Warning");
-            return false;
+            await _hyperVService.SetHostNetworkProfileCategoryAsync(adapter, category, _lifetimeCancellation.Token);
+            _hostAdaptersRead = null;
+            var categoryText = category == "Private" ? "Privat" : "Öffentlich";
+            AddNotification($"Netzprofil von „{adapter.AdapterName}“ auf „{categoryText}“ gesetzt.", "Success");
+            return true;
         }
-
-        var normalizedCategory = category.Trim() switch
+        catch (Exception ex)
         {
-            "Private" => "Private",
-            "Public" => "Public",
-            _ => string.Empty
-        };
-
-        if (string.IsNullOrWhiteSpace(normalizedCategory))
-        {
-            AddNotification("Netzprofil konnte nicht gesetzt werden: nur Private oder Public sind erlaubt.", "Warning");
-            return false;
+            AddNotification(ex.Message, "Warning");
+            throw;
         }
-
-        var updated = false;
-        await ExecuteBusyActionAsync("Host-Netzprofil wird geändert...", async token =>
+        finally
         {
-            await _hyperVService.SetHostNetworkProfileCategoryAsync(adapterName ?? string.Empty, normalizedCategory, token);
             await RefreshHostNetworkProfileAsync();
-
-            var targetText = string.IsNullOrWhiteSpace(adapterName)
-                ? "aktive Host-Netzprofile"
-                : $"Netzprofil von '{adapterName}'";
-
-            if (string.Equals(HostNetworkProfileCategory, normalizedCategory, StringComparison.OrdinalIgnoreCase))
-            {
-                var categoryText = normalizedCategory == "Private" ? "Privat" : "Öffentlich";
-                AddNotification($"{targetText} auf '{categoryText}' gesetzt.", "Success");
-                updated = true;
-            }
-            else
-            {
-                AddNotification(
-                    "Host-Netzprofil wurde nicht umgestellt. Häufige Ursache: aktives Domänenprofil oder Gruppenrichtlinie.",
-                    "Warning");
-                updated = false;
-            }
-        }, showNotificationOnErrorOnly: true);
-
-        return updated;
+        }
     }
 
     private async Task RefreshVmStatusByNameAsync(string vmName)
@@ -8918,6 +8703,8 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _networkGeneration = new(StringComparer.OrdinalIgnoreCase);
+
     private void InvalidateVmNetworkAdapterRuntimeCache(string vmName)
     {
         var normalizedVmName = (vmName ?? string.Empty).Trim();
@@ -8926,7 +8713,8 @@ public partial class MainViewModel : ViewModelBase
             return;
         }
 
-        _vmNetworkAdaptersRuntimeCacheByVmName.Remove(normalizedVmName);
+        _networkGeneration.AddOrUpdate(normalizedVmName, 1, (_, old) => old + 1);
+        _vmNetworkAdaptersRuntimeCacheByVmName.TryRemove(normalizedVmName, out _);
 
         lock (_vmNetworkLiveRefreshSync)
         {
@@ -9944,59 +9732,40 @@ public partial class MainViewModel : ViewModelBase
             .ToList();
     }
 
-    public async Task UnshareAllSharedUsbOnShutdownAsync(bool detachOnlyDuringSessionEnding = false)
+    public void BeginWindowsShutdown()
+    {
+        _usbIpService.SetShutdownCleanupMode(true);
+        _ = _lifetimeCancellation.CancelAsync();
+    }
+
+    public async Task CloseHostUsbAsync(bool unshare)
     {
         _usbIpService.SetShutdownCleanupMode(true);
         try
         {
-            if (IsBusy)
-            {
-                try
-                {
-                    await _usbIpService.ShutdownElevatedSessionAsync(CancellationToken.None);
-                }
-                catch (Exception ex)
-                {
-                    Log.Debug(ex, "Elevated USB session could not be closed during shutdown while busy.");
-                }
-
-                return;
-            }
-
-            await UnshareAllSharedUsbAsync(
-                timeout: TimeSpan.FromSeconds(20),
-                successMessage: "Beim Beenden wurden {0} USB-Freigabe(n) entfernt.",
-                failedMessage: "Beim Beenden konnten {0} USB-Freigabe(n) nicht entfernt werden.",
-                logContext: "shutdown",
-                detachOnly: detachOnlyDuringSessionEnding);
+            if (unshare && !IsBusy && !WindowsSessionEnd.IsPending && !_lifetimeCancellation.IsCancellationRequested)
+                await UnshareAllSharedUsbAsync(
+                    timeout: TimeSpan.FromSeconds(20),
+                    successMessage: "Beim Beenden wurden {0} USB-Freigabe(n) entfernt.",
+                    failedMessage: "Beim Beenden konnten {0} USB-Freigabe(n) nicht entfernt werden.",
+                    logContext: "shutdown");
         }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "USB-Freigaben konnten beim Beenden nicht vollständig entfernt werden.");
-        }
+        catch (Exception ex) { Log.Warning(ex, "USB-Freigaben konnten beim Beenden nicht vollständig entfernt werden."); }
         finally
         {
             try
             {
-                await _usbIpService.ShutdownElevatedSessionAsync(CancellationToken.None);
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                await _usbIpService.ShutdownElevatedSessionAsync(deadline.Token).WaitAsync(deadline.Token);
             }
-            catch (Exception ex)
-            {
-                Log.Debug(ex, "Elevated USB session could not be closed during shutdown cleanup.");
-            }
-
-            _usbIpService.SetShutdownCleanupMode(false);
+            catch (Exception ex) { Log.Debug(ex, "Elevated USB session closed or timed out."); }
         }
     }
 
-    public void SetUsbShutdownCleanupMode(bool enabled)
+    private async Task UnshareAllSharedUsbAsync(TimeSpan timeout, string successMessage, string failedMessage, string logContext)
     {
-        _usbIpService.SetShutdownCleanupMode(enabled);
-    }
-
-    private async Task UnshareAllSharedUsbAsync(TimeSpan timeout, string successMessage, string failedMessage, string logContext, bool detachOnly = false)
-    {
-        using var cts = new CancellationTokenSource(timeout);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCancellation.Token);
+        cts.CancelAfter(timeout);
         IReadOnlyList<UsbIpDeviceInfo> devices;
         try
         {
@@ -10050,6 +9819,7 @@ public partial class MainViewModel : ViewModelBase
 
         foreach (var busId in attachedBusIds)
         {
+            cts.Token.ThrowIfCancellationRequested();
             try
             {
                 await _usbIpService.DetachAsync(busId, cts.Token);
@@ -10079,46 +9849,45 @@ public partial class MainViewModel : ViewModelBase
             }
         }
 
-        if (!detachOnly)
+        if (logContext == "shutdown" && !IsProcessElevated())
         {
-            foreach (var device in sharedDevices)
-            {
-                try
-                {
-                    if (!string.IsNullOrWhiteSpace(device.BusId))
-                    {
-                        await _usbIpService.UnbindAsync(device.BusId, cts.Token);
-                    }
-                    else if (!string.IsNullOrWhiteSpace(device.PersistedGuid))
-                    {
-                        await _usbIpService.UnbindByPersistedGuidAsync(device.PersistedGuid, cts.Token);
-                    }
-                    else
-                    {
-                        failed++;
-                        continue;
-                    }
-
-                    released++;
-                }
-                catch (Exception ex)
-                {
-                    if (string.Equals(logContext, "shutdown", StringComparison.OrdinalIgnoreCase)
-                        && IsExpectedUsbDisconnectDuringShutdown(ex))
-                    {
-                        expectedShutdownDisconnects++;
-                        continue;
-                    }
-
-                    failed++;
-                    addFailureSummary(ex, "unbind");
-                }
-            }
+            Log.Information("USB connections closed where possible. Persistent bindings retained because removing them requires administrator privileges.");
+            return;
         }
-        else
+
+        foreach (var device in sharedDevices)
         {
-            released = Math.Max(released, attachedBusIds.Count - failed);
-            Log.Information("USB shutdown cleanup running in detach-only mode (SessionEnding). Unbind phase skipped.");
+            cts.Token.ThrowIfCancellationRequested();
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(device.BusId))
+                {
+                    await _usbIpService.UnbindAsync(device.BusId, cts.Token);
+                }
+                else if (!string.IsNullOrWhiteSpace(device.PersistedGuid))
+                {
+                    await _usbIpService.UnbindByPersistedGuidAsync(device.PersistedGuid, cts.Token);
+                }
+                else
+                {
+                    failed++;
+                    continue;
+                }
+
+                released++;
+            }
+            catch (Exception ex)
+            {
+                if (string.Equals(logContext, "shutdown", StringComparison.OrdinalIgnoreCase)
+                    && IsExpectedUsbDisconnectDuringShutdown(ex))
+                {
+                    expectedShutdownDisconnects++;
+                    continue;
+                }
+
+                failed++;
+                addFailureSummary(ex, "unbind");
+            }
         }
 
         if (failureSummaryByKey.Count > 0)
@@ -10194,37 +9963,8 @@ public partial class MainViewModel : ViewModelBase
         return false;
     }
 
-    private static string NormalizeVmConnectComputerName(string? computerName)
-    {
-        var normalized = computerName?.Trim() ?? string.Empty;
-
-        if (string.IsNullOrWhiteSpace(normalized)
-            || string.Equals(normalized, "localhost", StringComparison.OrdinalIgnoreCase))
-        {
-            return ResolvePreferredVmConnectComputerName();
-        }
-
-        return normalized;
-    }
-
-    private static string ResolvePreferredVmConnectComputerName()
-    {
-        var machine = Environment.MachineName.Trim();
-
-        try
-        {
-            var domainName = IPGlobalProperties.GetIPGlobalProperties().DomainName?.Trim() ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(domainName))
-            {
-                return $"{machine}.{domainName}";
-            }
-        }
-        catch
-        {
-        }
-
-        return machine;
-    }
+    private static string NormalizeVmConnectComputerName(string? computerName) =>
+        HyperVPowerShellService.ConsoleTarget(computerName);
 
     private bool ShouldOpenConsoleWithSessionEdit(string vmName)
     {
@@ -11111,6 +10851,8 @@ public partial class MainViewModel : ViewModelBase
             Subnets = source.Subnets,
             Gateway = source.Gateway,
             DnsServers = source.DnsServers,
+            InterfaceIndex = source.InterfaceIndex,
+            NetworkProfileName = source.NetworkProfileName,
             NetworkProfileCategory = source.NetworkProfileCategory,
             IsDefaultSwitch = source.IsDefaultSwitch
         };
