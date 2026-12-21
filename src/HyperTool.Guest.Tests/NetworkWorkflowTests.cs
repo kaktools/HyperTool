@@ -94,6 +94,62 @@ public class NetworkWorkflowTests
             new() { AdapterName = "NIC", InterfaceIndex = index, NetworkProfileName = "LAN", NetworkProfileCategory = current }, requested));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GuestOverviewUsesOnlySocketVmAndSkipsWarmSwitchQuery(bool includeSwitches)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var id = Guid.NewGuid();
+        var script = """
+            Import-Module Microsoft.PowerShell.Utility
+            function Get-VM($Id) { [pscustomobject]@{ Id=$Id; Name='test[1]' } }
+            function Get-VMNetworkAdapter($VM) {
+                if ($VM.Name -ne 'test[1]') {throw 'wrong VM'}
+                [pscustomobject]@{ Name='NIC1'; SwitchName='Dock'; IPAddresses=@('10.0.0.1','') }
+                [pscustomobject]@{ Name='NIC2'; IPAddresses=@() }
+            }
+            function Get-VMSwitch { [pscustomobject]@{ Name='Dock'; SwitchType='External' } }
+            """ + "\n" + HyperVPowerShellService.GuestNetworkScript(id, includeSwitches);
+        var run = await RunSimulationAsync(script);
+        Assert.Equal(0, run.ExitCode);
+        var result = System.Text.Json.JsonSerializer.Deserialize<GuestVmNetworkOverviewResult>(run.Output)!;
+        Assert.Equal(id.ToString(), result.VmId);
+        Assert.Equal(2, result.Adapters.Count);
+        Assert.Equal("10.0.0.1", Assert.Single(result.Adapters[0].IpAddresses));
+        Assert.Empty(result.Adapters[1].IpAddresses);
+        Assert.Equal(includeSwitches ? 1 : 0, result.Switches.Count);
+    }
+
+    [Fact]
+    public async Task FleetReadBatchesChildQueriesAndKeepsPerVmMappings()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var script = """
+            Import-Module Microsoft.PowerShell.Utility
+            function Get-VM {
+                [pscustomobject]@{ Name='one'; State='Running' }
+                [pscustomobject]@{ Name='two'; State='Off' }
+            }
+            function Get-VMNetworkAdapter($VM) {
+                if ($VM.Count -ne 2) { throw 'not batched' }
+                [pscustomobject]@{ VMName='one'; SwitchName='LAN' }
+                [pscustomobject]@{ VMName='one'; SwitchName='secondary' }
+            }
+            function Get-VMDvdDrive($VM) {
+                if ($VM.Count -ne 2) { throw 'not batched' }
+                [pscustomobject]@{ VMName='two'; Path='disk.iso' }
+            }
+            """ + "\n" + HyperVPowerShellService.VmInventoryScript;
+        var run = await RunSimulationAsync(script);
+        Assert.Equal(0, run.ExitCode);
+        using var lines = System.Text.Json.JsonDocument.Parse(run.Output);
+        Assert.Equal("LAN", lines.RootElement[0].GetProperty("CurrentSwitchName").GetString());
+        Assert.False(lines.RootElement[0].GetProperty("HasMountedIso").GetBoolean());
+        Assert.Equal("", lines.RootElement[1].GetProperty("CurrentSwitchName").GetString());
+        Assert.Equal("disk.iso", lines.RootElement[1].GetProperty("MountedIsoPath").GetString());
+    }
+
     // Only stand-ins, with module autoloading disabled. No actual network changes or UAC prompts.
     private static async Task<(int ExitCode, string Output)> RunSimulationAsync(string script)
     {

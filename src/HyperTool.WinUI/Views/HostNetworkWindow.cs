@@ -79,7 +79,10 @@ public sealed class HostNetworkWindow : Window
         head.Children.Add(new TextBlock { Text = "Übersicht aller Host-Adapter inklusive IP, Gateway und DNS.", Opacity = 0.82 });
         _adapterCountText = new TextBlock { Text = $"{_adapters.Count} Adapter gefunden", Opacity = 0.82 };
         head.Children.Add(_adapterCountText);
-        headCard.Child = head;
+        var top = new Grid();
+        top.Children.Add(head);
+        WinterTheme.Header(top, "Friends", 65, 660);
+        headCard.Child = top;
         root.Children.Add(headCard);
 
         _adapterListStack = new StackPanel { Spacing = 10 };
@@ -111,6 +114,7 @@ public sealed class HostNetworkWindow : Window
         root.Children.Add(close);
 
         host.Children.Add(root);
+        WinterTheme.Lights(host, 21);
         return host;
     }
 

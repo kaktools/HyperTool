@@ -8,6 +8,8 @@ public interface IHyperVService
 
     Task<HyperVVmInfo?> GetVmAsync(string vmName, CancellationToken cancellationToken);
 
+    Task<GuestVmNetworkOverviewResult> ReadGuestNetworkAsync(Guid vmId, bool includeSwitches, CancellationToken cancellationToken);
+
     Task<HyperVVmInfo?> GetVmByIdAsync(string vmId, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<VmHostResourcePacket>> GetVmHostResourceMetricsAsync(CancellationToken cancellationToken);

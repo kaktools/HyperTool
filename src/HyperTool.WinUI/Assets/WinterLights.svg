@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="208" height="36" preserveAspectRatio="none" viewBox="0 0 208 36">
+<path d="M0 1 Q104 34 208 1" fill="none" stroke="#408274" stroke-width="2.1"/><g transform="translate(13 4.9) rotate(16)"><circle r="9" cy="8" fill="#f24752" opacity=".13"/><path d="M0 0V6" fill="none" stroke="#478376" stroke-width="4"/><ellipse cy="8" rx="4" ry="5.5" fill="#f24752"/><ellipse cx="-1" cy="7" rx="1" ry="2.5" fill="#fffae5"/></g>
+<g transform="translate(39 11.1) rotate(12)"><circle r="9" cy="8" fill="#ffcc56" opacity=".13"/><path d="M0 0V6" fill="none" stroke="#478376" stroke-width="4"/><ellipse cy="8" rx="4" ry="5.5" fill="#ffcc56"/><ellipse cx="-1" cy="7" rx="1" ry="2.5" fill="#fffae5"/></g>
+<g transform="translate(65 15.2) rotate(8)"><circle r="9" cy="8" fill="#48c29a" opacity=".13"/><path d="M0 0V6" fill="none" stroke="#478376" stroke-width="4"/><ellipse cy="8" rx="4" ry="5.5" fill="#48c29a"/><ellipse cx="-1" cy="7" rx="1" ry="2.5" fill="#fffae5"/></g>
+<g transform="translate(91 17.2) rotate(4)"><circle r="9" cy="8" fill="#f9736c" opacity=".13"/><path d="M0 0V6" fill="none" stroke="#478376" stroke-width="4"/><ellipse cy="8" rx="4" ry="5.5" fill="#f9736c"/><ellipse cx="-1" cy="7" rx="1" ry="2.5" fill="#fffae5"/></g>
+<g transform="translate(117 17.2) rotate(0)"><circle r="9" cy="8" fill="#ffcc56" opacity=".13"/><path d="M0 0V6" fill="none" stroke="#478376" stroke-width="4"/><ellipse cy="8" rx="4" ry="5.5" fill="#ffcc56"/><ellipse cx="-1" cy="7" rx="1" ry="2.5" fill="#fffae5"/></g>
+<g transform="translate(143 15.2) rotate(-4)"><circle r="9" cy="8" fill="#47b4cc" opacity=".13"/><path d="M0 0V6" fill="none" stroke="#478376" stroke-width="4"/><ellipse cy="8" rx="4" ry="5.5" fill="#47b4cc"/><ellipse cx="-1" cy="7" rx="1" ry="2.5" fill="#fffae5"/></g>
+<g transform="translate(169 11.1) rotate(-8)"><circle r="9" cy="8" fill="#f75b64" opacity=".13"/><path d="M0 0V6" fill="none" stroke="#478376" stroke-width="4"/><ellipse cy="8" rx="4" ry="5.5" fill="#f75b64"/><ellipse cx="-1" cy="7" rx="1" ry="2.5" fill="#fffae5"/></g>
+<g transform="translate(195 4.9) rotate(-12)"><circle r="9" cy="8" fill="#ffcc56" opacity=".13"/><path d="M0 0V6" fill="none" stroke="#478376" stroke-width="4"/><ellipse cy="8" rx="4" ry="5.5" fill="#ffcc56"/><ellipse cx="-1" cy="7" rx="1" ry="2.5" fill="#fffae5"/></g>
+
+</svg>

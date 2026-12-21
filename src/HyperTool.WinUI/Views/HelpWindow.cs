@@ -63,7 +63,11 @@ public sealed class HelpWindow : Window
         titleStack.Children.Add(new TextBlock { Text = "HyperTool Hilfe", FontSize = 24, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         titleStack.Children.Add(new TextBlock { Text = "Kurzübersicht über Funktionen und Einstellungen", Opacity = 0.8 });
         headerRow.Children.Add(titleStack);
-        headerCard.Child = headerRow;
+        WinterTheme.Greeting(titleStack);
+        var festiveHeader = new Grid();
+        festiveHeader.Children.Add(headerRow);
+        WinterTheme.Header(festiveHeader, "Sleigh", 138, 510);
+        headerCard.Child = festiveHeader;
         root.Children.Add(headerCard);
 
         var bodyCard = CreateCard(12);
@@ -111,6 +115,7 @@ public sealed class HelpWindow : Window
         root.Children.Add(actions);
 
         host.Children.Add(root);
+        WinterTheme.Lights(host, 21);
         return host;
     }
 

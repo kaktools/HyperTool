@@ -40,6 +40,7 @@ public sealed class ThemeService : IThemeService
             return;
         }
 
+        Helpers.WinterTheme.ApplyPalette(targetThemeDictionary, normalizedTheme == "Dark");
         ApplyThemeResources(resources, targetThemeDictionary);
 
         var mergedDictionaries = resources.MergedDictionaries;

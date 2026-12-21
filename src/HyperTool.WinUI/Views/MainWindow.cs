@@ -236,6 +236,7 @@ public sealed class MainWindow : Window
         UIElement initialMainContent;
         if (showStartupSplash)
         {
+            _splashChrome.Hide(this);
             var startupSplash = BuildStartupSplashContent();
             mainLayout.Opacity = 0;
 
@@ -249,8 +250,6 @@ public sealed class MainWindow : Window
 
             initialMainContent = transitionHost;
             _isMainLayoutLoaded = false;
-
-            _ = ShowStartupSplashThenLoadMainLayoutAsync(startupSplash, mainLayout, transitionHost);
         }
         else
         {
@@ -260,6 +259,11 @@ public sealed class MainWindow : Window
 
         _windowHost = BuildWindowHost(initialMainContent);
         Content = _windowHost;
+        WinterTheme.Observe(_windowHost, () =>
+        {
+            _themeService.ApplyTheme(_viewModel.UiTheme);
+            UpdateTitleBarAppearance();
+        });
         DwmWindowHelper.ApplyContentCompensationForCurrentDpi(this, DefaultWindowWidth, DefaultWindowHeight);
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
@@ -300,6 +304,7 @@ public sealed class MainWindow : Window
 
         if (!showStartupSplash)
         {
+            AllowStartupDialogs();
             RequestVmChipsRefresh();
             RequestVmAdapterCardsRefresh();
         }
@@ -307,9 +312,19 @@ public sealed class MainWindow : Window
         Closed += OnWindowClosed;
     }
 
+    private readonly TaskCompletionSource _startupDialogsReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void AllowStartupDialogs() => _startupDialogsReady.TrySetResult();
+
+    public async Task PlayStartupAnimationAsync()
+    {
+        if (_startupSplash is null || _startupMainLayout is null || _startupTransitionHost is null) return;
+        try { await ShowStartupSplashThenLoadMainLayoutAsync(_startupSplash, _startupMainLayout, _startupTransitionHost); }
+        finally { ForceDismissStartupSplash(); }
+    }
+
     private async Task ShowStartupSplashThenLoadMainLayoutAsync(UIElement startupSplash, UIElement mainLayout, Grid transitionHost)
     {
-        await Task.Delay(TimeSpan.FromMilliseconds(620));
+        await SplashTiming.WaitForStartupAsync(_viewModel.StartupDataReady);
 
         if (_isMainLayoutLoaded)
         {
@@ -347,6 +362,7 @@ public sealed class MainWindow : Window
         await Task.Delay(205);
 
         transitionHost.Children.Remove(startupSplash);
+        _splashChrome.Restore();
         _isMainLayoutLoaded = true;
         _startupTransitionHost = null;
         _startupMainLayout = null;
@@ -357,7 +373,7 @@ public sealed class MainWindow : Window
 
     private async Task TryRefreshVmRuntimeStateInBackgroundAsync()
     {
-        if (_vmRuntimeAutoRefreshInProgress)
+        if (_vmRuntimeAutoRefreshInProgress || !_viewModel.StartupDataReady.IsCompleted)
         {
             return;
         }
@@ -416,6 +432,7 @@ public sealed class MainWindow : Window
         {
         }
 
+        _splashChrome.Restore();
         _isMainLayoutLoaded = true;
         _startupTransitionHost = null;
         _startupMainLayout = null;
@@ -487,6 +504,7 @@ public sealed class MainWindow : Window
             _themeTransitionStatusText.Text = statusText;
         }
 
+        _splashChrome.Hide(this);
         _themeTransitionOverlay.IsHitTestVisible = true;
         _themeTransitionOverlay.Visibility = Visibility.Visible;
         await AnimateOpacityAsync(_themeTransitionOverlay, from: _themeTransitionOverlay.Opacity, to: 1.0, durationMs: 130);
@@ -511,6 +529,7 @@ public sealed class MainWindow : Window
             _themeTransitionOverlay.Opacity = 0;
             _themeTransitionOverlay.Visibility = Visibility.Collapsed;
             _themeTransitionOverlay.IsHitTestVisible = false;
+            _splashChrome.Restore();
         }
     }
 
@@ -634,6 +653,8 @@ public sealed class MainWindow : Window
             });
     }
 
+    private readonly SplashChrome _splashChrome = new();
+
     private UIElement BuildLayout()
     {
         _navButtons.Clear();
@@ -720,6 +741,8 @@ public sealed class MainWindow : Window
         Grid.SetColumnSpan(chipNavigationGrid, 2);
         chipNavigationGrid.Margin = new Thickness(0, 2, 0, 0);
         headerGrid.Children.Add(titleStack);
+        WinterTheme.Header(headerGrid, "Sleigh", 110, 340);
+        _splashChrome.Attach(headerGrid);
 
         var titleActions = new StackPanel
         {
@@ -1015,6 +1038,7 @@ public sealed class MainWindow : Window
         bottomCard.Child = bottom;
         Grid.SetRow(bottomCard, 6);
         root.Children.Add(bottomCard);
+        WinterTheme.Workspace(root, headerCard, bottomCard, _notificationExpandedGrid);
 
         UpdateNoticeVisibility();
         UpdateBusyAndNotificationPanel();
@@ -1377,6 +1401,7 @@ public sealed class MainWindow : Window
 
     private async Task ShowStartupUpdatePromptAsync()
     {
+        await _startupDialogsReady.Task;
         if (_startupUpdatePromptShown || _startupUpdatePromptInProgress)
         {
             return;
@@ -3568,26 +3593,7 @@ public sealed class MainWindow : Window
 
     private static Border CreateCard(Thickness margin, double padding, double cornerRadius)
     {
-        var gradientBrush = new LinearGradientBrush
-        {
-            StartPoint = new Windows.Foundation.Point(0, 0),
-            EndPoint = new Windows.Foundation.Point(1, 1)
-        };
-
-        var topBrush = Application.Current.Resources["SurfaceTopBrush"] as SolidColorBrush;
-        var bottomBrush = Application.Current.Resources["SurfaceBottomBrush"] as SolidColorBrush;
-
-        gradientBrush.GradientStops.Add(new GradientStop
-        {
-            Color = topBrush?.Color ?? Windows.UI.Color.FromArgb(0xFA, 0xFF, 0xFF, 0xFF),
-            Offset = 0.0
-        });
-        gradientBrush.GradientStops.Add(new GradientStop
-        {
-            Color = bottomBrush?.Color ?? Windows.UI.Color.FromArgb(0xF0, 0xF2, 0xF8, 0xFF),
-            Offset = 1.0
-        });
-
+        var gradientBrush = WinterTheme.CardBackground();
         return new Border
         {
             Margin = margin,
@@ -6354,6 +6360,7 @@ public sealed class MainWindow : Window
                 titleBar.ButtonInactiveBackgroundColor = Color.FromArgb(0xFF, 0xE6, 0xF2, 0xFF);
                 titleBar.ButtonInactiveForegroundColor = Color.FromArgb(0xFF, 0x4E, 0x66, 0x83);
             }
+            WinterTheme.TitleBar(titleBar, IsDarkMode());
         }
         catch
         {

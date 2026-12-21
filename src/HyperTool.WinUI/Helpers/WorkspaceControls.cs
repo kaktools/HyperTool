@@ -28,6 +28,7 @@ internal static class WorkspaceControls
         row.Children.Add(new TextBlock { Text = version, FontSize = splash ? 13 : 11,
             VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(3, splash ? 9 : 5, 0, 0),
             Foreground = splash ? new SolidColorBrush(Views.LifecycleVisuals.TextSecondary) : Brush("TextMutedBrush") });
+        if (!splash) WinterTheme.Mark(row);
         return row;
     }
 
@@ -43,8 +44,9 @@ internal static class WorkspaceControls
         var panel = new StackPanel { Spacing = 16, HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center, Width = 340 };
         var icon = guest ? "HyperTool.Guest.Icon.Transparent.png" : "HyperTool.Icon.Transparent.png";
-        panel.Children.Add(new Image { Width = 92, Height = 92,
-            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/" + icon)) });
+        var logo = new Image { Width = 92, Height = 92,
+            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/" + icon)) };
+        panel.Children.Add(logo);
         panel.Children.Add(Wordmark(guest, splash: true));
         panel.Children.Add(new ProgressBar { Height = 4, Width = 268, IsIndeterminate = true,
             Foreground = new SolidColorBrush(accent), Background = new SolidColorBrush(Windows.UI.Color.FromArgb(36, 255, 255, 255)) });
@@ -53,6 +55,7 @@ internal static class WorkspaceControls
         status.Foreground = new SolidColorBrush(Views.LifecycleVisuals.TextSecondary);
         panel.Children.Add(status);
         root.Children.Add(panel);
+        WinterTheme.Lifecycle(root, panel, logo, status, guest);
         return root;
     }
 
@@ -109,6 +112,7 @@ internal static class WorkspaceControls
         var shortcut = new KeyboardAccelerator { Modifiers = VirtualKeyModifiers.Control, Key = VirtualKey.K };
         shortcut.Invoked += (_, e) =>
         {
+            if (!header.IsHitTestVisible || header.Opacity == 0) return;
             box.Focus(FocusState.Keyboard);
             Populate();
             e.Handled = true;
@@ -184,6 +188,58 @@ internal static class WorkspaceControls
             "🛠" => "\uE90F", _ => "\uE946"
         }
     };
+}
+
+// Keep the app header out of both sides of the transition. A popup from the
+// AutoSuggestBox would otherwise be drawn above the splash, even with zero opacity.
+internal sealed class SplashChrome
+{
+    private Grid? _header;
+    private Microsoft.UI.Windowing.OverlappedPresenter? _presenter;
+    private bool _hidden;
+    internal void Attach(Grid header)
+    {
+        _header = header;
+        if (_hidden) SetHeader(false);
+    }
+
+    private void SetHeader(bool visible)
+    {
+        if (_header is null) return;
+        _header.IsHitTestVisible = visible;
+        _header.Opacity = visible ? 1 : 0;
+        foreach (var box in _header.Children.OfType<StackPanel>().SelectMany(p => p.Children.OfType<AutoSuggestBox>()))
+        {
+            if (!visible) box.IsSuggestionListOpen = false;
+            box.IsEnabled = visible;
+        }
+    }
+
+    internal void Hide(Window window)
+    {
+        if (_hidden) return;
+        _hidden = true;
+        SetHeader(false);
+        try
+        {
+            if (window.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter { HasTitleBar: true } presenter)
+            {
+                presenter.SetBorderAndTitleBar(presenter.HasBorder, false);
+                _presenter = presenter;
+            }
+        }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
+    }
+
+    internal void Restore()
+    {
+        if (!_hidden) return;
+        _hidden = false;
+        SetHeader(true);
+        try { _presenter?.SetBorderAndTitleBar(true, true); }
+        catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
+        finally { _presenter = null; }
+    }
 }
 
 // Wrap independent actions instead of hiding infrequent commands beyond the viewport.

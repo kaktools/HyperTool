@@ -40,7 +40,7 @@ public partial class MainViewModel : ViewModelBase
     private static readonly TimeSpan UsbDisconnectRecoveryFreshnessWindow = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan VmOffDetachSuppressionLogInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan GuestVmNetworkSwitchCacheTtl = TimeSpan.FromSeconds(15);
-    private static readonly TimeSpan GuestVmNetworkResolutionCacheTtl = TimeSpan.FromSeconds(45);
+
     private static readonly TimeSpan VmNetworkAdapterRuntimeCacheTtl = TimeSpan.FromSeconds(45);
     private static readonly TimeSpan VmNetworkAdapterLiveRefreshMinInterval = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan VmNetworkAdapterWarmupTimeout = TimeSpan.FromSeconds(4);
@@ -488,6 +488,7 @@ public partial class MainViewModel : ViewModelBase
     private readonly SemaphoreSlim _usbTrayRefreshGate = new(1, 1);
     private readonly SemaphoreSlim _vmStatusRefreshGate = new(1, 1);
     private readonly SemaphoreSlim _guestVmNetworkCommandGate = new(1, 1);
+    private readonly SemaphoreSlim _guestVmNetworkReadGate = new(2, 2);
     private readonly HashSet<string> _usbAutoShareDeviceKeys = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, UsbDeviceMetadataEntry> _usbDeviceMetadataByKey = new(StringComparer.OrdinalIgnoreCase);
     private DateTimeOffset _lastTrayUsbMaintenanceRefreshUtc = DateTimeOffset.MinValue;
@@ -526,12 +527,8 @@ public partial class MainViewModel : ViewModelBase
     private DateTimeOffset _suppressGuestDisconnectUsbAutoDetachUntilUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastVmOffDetachSuppressionLogUtc = DateTimeOffset.MinValue;
     private int _suppressedVmOffDetachLogCount;
-    private IReadOnlyList<HostVmSwitchInfo> _cachedGuestVmNetworkSwitches = [];
-    private DateTimeOffset _cachedGuestVmNetworkSwitchesAtUtc = DateTimeOffset.MinValue;
-    private string _cachedGuestVmResolutionSourceVmId = string.Empty;
-    private string _cachedGuestVmResolutionGuestComputerName = string.Empty;
-    private DateTimeOffset _cachedGuestVmResolutionAtUtc = DateTimeOffset.MinValue;
-    private GuestVmNetworkCommandVmResolution? _cachedGuestVmResolution;
+    private sealed record GuestSwitchCache(DateTimeOffset Created, IReadOnlyList<HostVmSwitchInfo> Switches);
+    private volatile GuestSwitchCache? _guestSwitchCache;
     private readonly object _startupReadCacheSync = new();
     private StartupReadCacheSnapshot? _startupReadCacheSnapshot;
     private string _startupReadCacheVmFingerprint = string.Empty;
@@ -1463,6 +1460,9 @@ public partial class MainViewModel : ViewModelBase
                || state.Contains("Läuft", StringComparison.OrdinalIgnoreCase);
     }
 
+    private readonly TaskCompletionSource _primaryData = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task StartupDataReady => _primaryData.Task;
+
     private async Task InitializeAsync()
     {
         LogHostDebug("host.init.begin SelectedMenuIndex={SelectedMenuIndex}; UpdateCheckOnStartup={UpdateCheckOnStartup}; TrayVmCount={TrayVmCount}",
@@ -1600,22 +1600,23 @@ public partial class MainViewModel : ViewModelBase
         LogHostDebug("host.startup.refresh.begin StartupCacheApplied={StartupCacheApplied}", _startupReadCacheApplied);
         try
         {
-            // Prioritize VM + adapter/switch visibility first.
-            await LoadVmsFromHyperVWithRetryAsync(showSuccessNotification: !_startupReadCacheApplied, useBusyIndicator: false, persistStartupCache: true);
+            // The switch list does not depend on completing the VM inventory.
+            var machinesTask = LoadVmsFromHyperVWithRetryAsync(showSuccessNotification: !_startupReadCacheApplied, useBusyIndicator: false, persistStartupCache: true);
+            var switchesTask = RefreshSwitchesAsync(showSuccessNotification: !_startupReadCacheApplied, useBusyIndicator: false, persistStartupCache: true);
+            await Task.WhenAll(machinesTask, switchesTask);
             LogHostDebug("host.startup.refresh.vms.done VmCount={VmCount}", AvailableVms.Count);
 
-            // Warm cache for selected/tray VMs in background so tray network menus open faster.
+            // Refresh the selection below. Only other tray VMs need background prefetch.
             _ = WarmVmNetworkAdapterCacheForPriorityVmsAsync();
             LogHostDebug("host.startup.refresh.adapterwarmup.scheduled");
 
-            var selectedVmNetworkTask = EnsureSelectedVmNetworkSelectionAsync(showNotificationOnMissingSwitch: false);
-            var switchesTask = RefreshSwitchesAsync(showSuccessNotification: !_startupReadCacheApplied, useBusyIndicator: false, persistStartupCache: true);
-            await Task.WhenAll(selectedVmNetworkTask, switchesTask);
+            await EnsureSelectedVmNetworkSelectionAsync(showNotificationOnMissingSwitch: false);
             LogHostDebug("host.startup.refresh.network.done SelectedVm={SelectedVm}; AdapterCount={AdapterCount}; SwitchCount={SwitchCount}",
                 SelectedVm?.Name ?? "<none>",
                 AvailableVmNetworkAdapters.Count,
                 AvailableSwitches.Count);
 
+            _primaryData.TrySetResult();
             // Secondary startup data can complete afterward.
             await Task.WhenAll(RefreshHostNetworkProfileAsync(), WarmHostNetworkAdapterCacheAsync());
             await RefreshVmStatusAsync();
@@ -1630,6 +1631,7 @@ public partial class MainViewModel : ViewModelBase
         {
             Log.Warning(ex, "Startup background refresh failed.");
         }
+        finally { _primaryData.TrySetResult(); }
     }
 
     private async Task WarmVmNetworkAdapterCacheForPriorityVmsAsync()
@@ -1654,7 +1656,7 @@ public partial class MainViewModel : ViewModelBase
             }
 
             var dedupedVmNames = priorityVmNames
-                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Where(name => !string.Equals(name, SelectedVm?.Name?.Trim(), StringComparison.OrdinalIgnoreCase))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .Take(StartupVmNetworkAdapterWarmupLimit)
                 .ToList();
@@ -2613,7 +2615,10 @@ public partial class MainViewModel : ViewModelBase
     private async Task RefreshSwitchesAsync(bool showSuccessNotification = true, bool useBusyIndicator = true, bool persistStartupCache = true)
     {
         LogHostDebug("host.switches.refresh.begin BusyIndicator={BusyIndicator}; PersistStartupCache={PersistStartupCache}", useBusyIndicator, persistStartupCache);
-        AreSwitchesLoaded = false;
+        if (useBusyIndicator || AvailableSwitches.Count == 0)
+        {
+            AreSwitchesLoaded = false;
+        }
 
         async Task refreshAction(CancellationToken token)
         {
@@ -7601,108 +7606,63 @@ public partial class MainViewModel : ViewModelBase
     }
 
     public async Task<GuestVmNetworkOverviewResult> GetGuestVmNetworkOverviewAsync(
-        GuestVmNetworkOverviewRequest request,
-        CancellationToken cancellationToken)
+        GuestVmNetworkOverviewRequest request, CancellationToken cancellationToken)
     {
-        var sourceVmId = (request?.SourceVmId ?? string.Empty).Trim();
-        var guestComputerName = (request?.GuestComputerName ?? string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(sourceVmId) && string.IsNullOrWhiteSpace(guestComputerName))
-        {
-            return new GuestVmNetworkOverviewResult
-            {
-                Success = false,
-                ErrorCode = "identity_missing",
-                Message = "Guest-Identität fehlt."
-            };
-        }
+        // The socket listener overwrites SourceVmId with the authenticated remote endpoint.
+        if (!Guid.TryParse(request?.SourceVmId, out var id) || id == Guid.Empty)
+            return new() { ErrorCode = "identity_missing", Message = "VM am Socket nicht erkannt." };
 
-        await _guestVmNetworkCommandGate.WaitAsync(cancellationToken);
+        var clock = Stopwatch.StartNew();
+        var entered = false;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(GuestNetworkReads.HostTimeout);
         try
         {
-            var resolution = await ResolveVmForGuestNetworkCommandAsync(sourceVmId, guestComputerName, cancellationToken);
-            if (!resolution.Success)
+            await _guestVmNetworkReadGate.WaitAsync(budget.Token);
+            entered = true;
+            var cache = _guestSwitchCache;
+            var cached = cache is not null && cache.Switches.Count > 0
+                && DateTimeOffset.UtcNow - cache.Created <= GuestVmNetworkSwitchCacheTtl;
+            var result = await _hyperVService.ReadGuestNetworkAsync(id, !cached, budget.Token);
+            if (cached) result.Switches = cache!.Switches.ToList();
+            else _guestSwitchCache = new GuestSwitchCache(DateTimeOffset.UtcNow, result.Switches);
+            result.Switches = result.Switches.Where(s => !string.IsNullOrWhiteSpace(s.Name))
+                .OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            result.Adapters = result.Adapters.Where(a => !string.IsNullOrWhiteSpace(a.Name))
+                .OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            foreach (var adapter in result.Adapters)
             {
-                return new GuestVmNetworkOverviewResult
+                adapter.SwitchName = NormalizeSwitchDisplayName(adapter.SwitchName);
+                var live = new HyperVVmNetworkAdapterInfo
                 {
-                    Success = false,
-                    VmName = resolution.VmName,
-                    VmId = resolution.VmId,
-                    ErrorCode = resolution.ErrorCode,
-                    Message = resolution.Message
+                    Name = adapter.Name, SwitchName = adapter.SwitchName,
+                    MacAddress = adapter.MacAddress, IpAddresses = [.. adapter.IpAddresses]
                 };
+                ApplyGuestNetworkDiagnosticsToAdapter(live);
+                adapter.Ipv4Address = live.Ipv4Address;
+                adapter.Ipv4SubnetMask = live.Ipv4SubnetMask;
+                adapter.Ipv4Gateway = live.Ipv4Gateway;
+                adapter.GuestComputerName = live.GuestComputerName;
             }
-
-            var adaptersTask = _hyperVService.GetVmNetworkAdaptersAsync(resolution.VmName, cancellationToken);
-            var switchesTask = GetGuestVmNetworkSwitchesCachedAsync(cancellationToken);
-            await Task.WhenAll(adaptersTask, switchesTask);
-
-            var adapters = adaptersTask.Result;
-            var normalizedAdapters = adapters
-                .Select(adapter => new HostVmNetworkAdapterInfo
-                {
-                    Name = adapter.Name,
-                    SwitchName = NormalizeSwitchDisplayName(adapter.SwitchName),
-                    MacAddress = adapter.MacAddress,
-                    IpAddresses = [.. adapter.IpAddresses]
-                })
-                .Where(adapter => !string.IsNullOrWhiteSpace((adapter.Name ?? string.Empty).Trim()))
-                .GroupBy(adapter => (adapter.Name ?? string.Empty).Trim(), StringComparer.OrdinalIgnoreCase)
-                .Select(group => group.First())
-                .ToList();
-
-            foreach (var adapter in normalizedAdapters)
-            {
-                var tempAdapter = new HyperVVmNetworkAdapterInfo
-                {
-                    Name = adapter.Name,
-                    SwitchName = adapter.SwitchName,
-                    MacAddress = adapter.MacAddress,
-                    IpAddresses = [.. adapter.IpAddresses]
-                };
-
-                ApplyGuestNetworkDiagnosticsToAdapter(tempAdapter);
-                adapter.Ipv4Address = tempAdapter.Ipv4Address;
-                adapter.Ipv4SubnetMask = tempAdapter.Ipv4SubnetMask;
-                adapter.Ipv4Gateway = tempAdapter.Ipv4Gateway;
-                adapter.GuestComputerName = tempAdapter.GuestComputerName;
-            }
-
-            var normalizedSwitches = switchesTask.Result;
-
-            return new GuestVmNetworkOverviewResult
-            {
-                Success = true,
-                VmName = resolution.VmName,
-                VmId = resolution.VmId,
-                ErrorCode = string.Empty,
-                Message = "OK",
-                Adapters = normalizedAdapters
-                    .OrderBy(adapter => string.IsNullOrWhiteSpace(adapter.Name) ? "Network Adapter" : adapter.Name, StringComparer.OrdinalIgnoreCase)
-                    .ToList(),
-                Switches = normalizedSwitches.ToList()
-            };
+            result.Success = true;
+            result.Message = "OK";
+            Log.Debug("Guest network read VmId={VmId} SwitchCache={Cached} DurationMs={Ms}", id, cached, clock.ElapsedMilliseconds);
+            return result;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && budget.IsCancellationRequested)
         {
-            throw;
+            Log.Warning("Guest network timeout VmId={VmId} EnteredGate={Entered} DurationMs={Ms}", id, entered, clock.ElapsedMilliseconds);
+            return new() { ErrorCode = "host_timeout", Message = "Hyper-V benötigt länger als erwartet. Bitte erneut aktualisieren." };
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
-            Log.Warning(ex,
-                "Guest-initiated VM network overview failed. GuestComputerName={GuestComputerName}; SourceVmId={SourceVmId}",
-                string.IsNullOrWhiteSpace(guestComputerName) ? "unknown" : guestComputerName,
-                string.IsNullOrWhiteSpace(sourceVmId) ? "unknown" : sourceVmId);
-
-            return new GuestVmNetworkOverviewResult
-            {
-                Success = false,
-                ErrorCode = "overview_failed",
-                Message = string.IsNullOrWhiteSpace(ex.Message) ? "Netzwerkdaten konnten nicht geladen werden." : ex.Message.Trim()
-            };
+            Log.Warning(ex, "Guest network read failed for {VmId} after {Ms} ms", id, clock.ElapsedMilliseconds);
+            return new() { ErrorCode = "overview_failed", Message = "Hyper-V konnte die Netzwerkdaten nicht abrufen. Details im Host-Log." };
         }
         finally
         {
-            _guestVmNetworkCommandGate.Release();
+            if (entered) _guestVmNetworkReadGate.Release();
         }
     }
 
@@ -7817,240 +7777,14 @@ public partial class MainViewModel : ViewModelBase
         }
     }
 
-    private async Task<GuestVmNetworkCommandVmResolution> ResolveVmForGuestNetworkCommandAsync(
-        string sourceVmId,
-        string guestComputerName,
-        CancellationToken cancellationToken)
+    private void CacheGuestSwitches(IReadOnlyList<HyperVSwitchInfo> switches)
     {
-        var normalizedSourceVmId = NormalizeVmId(sourceVmId);
-        var normalizedGuestComputerName = guestComputerName.Trim();
-
-        if (TryGetCachedGuestVmNetworkResolution(normalizedSourceVmId, normalizedGuestComputerName, out var cachedResolution))
+        _guestSwitchCache = new GuestSwitchCache(DateTimeOffset.UtcNow, switches.Select(item => new HostVmSwitchInfo
         {
-            return cachedResolution;
-        }
-
-        IReadOnlyList<HyperVVmInfo>? runtimeVms = null;
-
-        if (!string.IsNullOrWhiteSpace(normalizedSourceVmId))
-        {
-            var vmFromConfig = AvailableVms.FirstOrDefault(vm =>
-                !string.IsNullOrWhiteSpace(vm.VmId)
-                && string.Equals(NormalizeVmId(vm.VmId), normalizedSourceVmId, StringComparison.OrdinalIgnoreCase));
-            if (vmFromConfig is not null)
-            {
-                var resolution = new GuestVmNetworkCommandVmResolution(
-                    Success: true,
-                    VmName: vmFromConfig.Name,
-                    VmId: vmFromConfig.VmId,
-                    ErrorCode: string.Empty,
-                    Message: string.Empty);
-                UpdateCachedGuestVmNetworkResolution(normalizedSourceVmId, normalizedGuestComputerName, resolution);
-                return resolution;
-            }
-
-            var vmFromVmIdLookup = await _hyperVService.GetVmByIdAsync(normalizedSourceVmId, cancellationToken);
-            if (vmFromVmIdLookup is not null)
-            {
-                var resolution = new GuestVmNetworkCommandVmResolution(
-                    Success: true,
-                    VmName: vmFromVmIdLookup.Name,
-                    VmId: vmFromVmIdLookup.VmId,
-                    ErrorCode: string.Empty,
-                    Message: string.Empty);
-                UpdateCachedGuestVmNetworkResolution(normalizedSourceVmId, normalizedGuestComputerName, resolution);
-                return resolution;
-            }
-
-            runtimeVms = await _hyperVService.GetVmsAsync(cancellationToken);
-            var vmFromRuntime = runtimeVms.FirstOrDefault(vm =>
-                !string.IsNullOrWhiteSpace(vm.VmId)
-                && string.Equals(NormalizeVmId(vm.VmId), normalizedSourceVmId, StringComparison.OrdinalIgnoreCase));
-            if (vmFromRuntime is not null)
-            {
-                var resolution = new GuestVmNetworkCommandVmResolution(
-                    Success: true,
-                    VmName: vmFromRuntime.Name,
-                    VmId: vmFromRuntime.VmId,
-                    ErrorCode: string.Empty,
-                    Message: string.Empty);
-                UpdateCachedGuestVmNetworkResolution(normalizedSourceVmId, normalizedGuestComputerName, resolution);
-                return resolution;
-            }
-        }
-
-        if (string.IsNullOrWhiteSpace(normalizedSourceVmId) && !string.IsNullOrWhiteSpace(normalizedGuestComputerName))
-        {
-            runtimeVms ??= await _hyperVService.GetVmsAsync(cancellationToken);
-            var adaptersByVmName = await _hyperVService.GetAllVmNetworkAdaptersAsync(cancellationToken);
-
-            var candidateVmNames = AvailableVms
-                .Select(vm => vm.Name)
-                .Concat(runtimeVms.Select(vm => vm.Name))
-                .Where(static vmName => !string.IsNullOrWhiteSpace(vmName))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(static vmName => vmName, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            var matchingVmNames = new List<string>();
-            foreach (var vmName in candidateVmNames)
-            {
-                if (!adaptersByVmName.TryGetValue(vmName, out var adapters) || adapters.Count == 0)
-                {
-                    continue;
-                }
-
-                var matched = adapters.Any(adapter =>
-                {
-                    var copiedAdapter = new HyperVVmNetworkAdapterInfo
-                    {
-                        Name = adapter.Name,
-                        SwitchName = adapter.SwitchName,
-                        MacAddress = adapter.MacAddress,
-                        IpAddresses = [.. adapter.IpAddresses]
-                    };
-
-                    ApplyGuestNetworkDiagnosticsToAdapter(copiedAdapter);
-                    return !string.IsNullOrWhiteSpace(copiedAdapter.GuestComputerName)
-                           && string.Equals(copiedAdapter.GuestComputerName.Trim(), normalizedGuestComputerName, StringComparison.OrdinalIgnoreCase);
-                });
-
-                if (matched)
-                {
-                    matchingVmNames.Add(vmName);
-                }
-            }
-
-            if (matchingVmNames.Count == 1)
-            {
-                var resolvedVmName = matchingVmNames[0];
-                var resolvedVmId = ResolveVmIdForName(resolvedVmName, runtimeVms);
-                var resolution = new GuestVmNetworkCommandVmResolution(
-                    Success: true,
-                    VmName: resolvedVmName,
-                    VmId: resolvedVmId,
-                    ErrorCode: string.Empty,
-                    Message: string.Empty);
-                UpdateCachedGuestVmNetworkResolution(normalizedSourceVmId, normalizedGuestComputerName, resolution);
-                return resolution;
-            }
-
-            if (matchingVmNames.Count > 1)
-            {
-                return new GuestVmNetworkCommandVmResolution(
-                    Success: false,
-                    VmName: string.Empty,
-                    VmId: string.Empty,
-                    ErrorCode: "ambiguous_guest",
-                    Message: $"Guest '{normalizedGuestComputerName}' passt zu mehreren VMs ({string.Join(", ", matchingVmNames)}). Bitte SourceVmId senden.");
-            }
-        }
-
-        return new GuestVmNetworkCommandVmResolution(
-            Success: false,
-            VmName: string.Empty,
-            VmId: string.Empty,
-            ErrorCode: "vm_not_found",
-            Message: string.IsNullOrWhiteSpace(normalizedGuestComputerName)
-                ? "Zu SourceVmId wurde keine VM gefunden."
-                : $"Keine passende VM für Guest '{normalizedGuestComputerName}' gefunden.");
-    }
-
-    private string ResolveVmIdForName(string vmName, IReadOnlyList<HyperVVmInfo>? runtimeVms)
-    {
-        var normalizedVmName = (vmName ?? string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(normalizedVmName))
-        {
-            return string.Empty;
-        }
-
-        var configuredVm = AvailableVms.FirstOrDefault(vm =>
-            string.Equals((vm.Name ?? string.Empty).Trim(), normalizedVmName, StringComparison.OrdinalIgnoreCase));
-        if (!string.IsNullOrWhiteSpace(configuredVm?.VmId))
-        {
-            return configuredVm!.VmId.Trim();
-        }
-
-        var runtimeVm = runtimeVms?.FirstOrDefault(vm =>
-            string.Equals((vm.Name ?? string.Empty).Trim(), normalizedVmName, StringComparison.OrdinalIgnoreCase));
-        return (runtimeVm?.VmId ?? string.Empty).Trim();
-    }
-
-    private bool TryGetCachedGuestVmNetworkResolution(
-        string sourceVmId,
-        string guestComputerName,
-        out GuestVmNetworkCommandVmResolution resolution)
-    {
-        resolution = default!;
-
-        if (_cachedGuestVmResolution is null)
-        {
-            return false;
-        }
-
-        if ((DateTimeOffset.UtcNow - _cachedGuestVmResolutionAtUtc) > GuestVmNetworkResolutionCacheTtl)
-        {
-            return false;
-        }
-
-        var sourceMatch = !string.IsNullOrWhiteSpace(sourceVmId)
-                          && string.Equals(sourceVmId, _cachedGuestVmResolutionSourceVmId, StringComparison.OrdinalIgnoreCase);
-        var guestMatch = !string.IsNullOrWhiteSpace(guestComputerName)
-                         && string.Equals(guestComputerName, _cachedGuestVmResolutionGuestComputerName, StringComparison.OrdinalIgnoreCase);
-
-        if (!string.IsNullOrWhiteSpace(sourceVmId) ? !sourceMatch : !guestMatch)
-        {
-            return false;
-        }
-
-        resolution = _cachedGuestVmResolution;
-        return true;
-    }
-
-    private void UpdateCachedGuestVmNetworkResolution(
-        string sourceVmId,
-        string guestComputerName,
-        GuestVmNetworkCommandVmResolution resolution)
-    {
-        if (!resolution.Success)
-        {
-            return;
-        }
-
-        _cachedGuestVmResolution = resolution;
-        _cachedGuestVmResolutionSourceVmId = sourceVmId;
-        _cachedGuestVmResolutionGuestComputerName = guestComputerName;
-        _cachedGuestVmResolutionAtUtc = DateTimeOffset.UtcNow;
-    }
-
-    private async Task<IReadOnlyList<HostVmSwitchInfo>> GetGuestVmNetworkSwitchesCachedAsync(CancellationToken cancellationToken)
-    {
-        var age = DateTimeOffset.UtcNow - _cachedGuestVmNetworkSwitchesAtUtc;
-        if (_cachedGuestVmNetworkSwitches.Count > 0 && age <= GuestVmNetworkSwitchCacheTtl)
-        {
-            return _cachedGuestVmNetworkSwitches;
-        }
-
-        var switches = await _hyperVService.GetVmSwitchesAsync(cancellationToken);
-        return CacheGuestSwitches(switches);
-    }
-
-    private IReadOnlyList<HostVmSwitchInfo> CacheGuestSwitches(IReadOnlyList<HyperVSwitchInfo> switches)
-    {
-        var normalizedSwitches = switches
-            .Select(vmSwitch => new HostVmSwitchInfo
-            {
-                Name = (vmSwitch.Name ?? string.Empty).Trim(),
-                SwitchType = (vmSwitch.SwitchType ?? string.Empty).Trim(),
-                NetAdapterInterfaceDescription = (vmSwitch.NetAdapterInterfaceDescription ?? string.Empty).Trim()
-            })
-            .Where(vmSwitch => !string.IsNullOrWhiteSpace(vmSwitch.Name))
-            .OrderBy(vmSwitch => vmSwitch.Name, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        _cachedGuestVmNetworkSwitches = normalizedSwitches;
-        _cachedGuestVmNetworkSwitchesAtUtc = DateTimeOffset.UtcNow;
-        return _cachedGuestVmNetworkSwitches;
+            Name = item.Name,
+            SwitchType = item.SwitchType,
+            NetAdapterInterfaceDescription = item.NetAdapterInterfaceDescription
+        }).ToList());
     }
 
     private sealed record GuestVmNetworkCommandVmResolution(
@@ -8073,6 +7807,7 @@ public partial class MainViewModel : ViewModelBase
             await RefreshTrayVmRuntimeStatesAsync(token);
 
             var switches = await _hyperVService.GetVmSwitchesAsync(token);
+            CacheGuestSwitches(switches);
             AvailableSwitches.Clear();
             foreach (var vmSwitch in switches.OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase))
             {
@@ -10192,14 +9927,22 @@ public partial class MainViewModel : ViewModelBase
             if (openConsole) AddNotification($"Konsole für '{vmName}' aufgerufen.", "Info");
         });
 
-        // A slow status read must not hold the busy flag or change the current selection.
+        // Release the command immediately. A slow status read must not hold the
+        // tray open or change the selection after a second action.
+        _ = RefreshStartedVmAsync(vmName);
+    }
+
+    private async Task RefreshStartedVmAsync(string vmName)
+    {
         InvalidateVmNetworkAdapterRuntimeCache(vmName);
+        var generation = _networkGeneration.GetValueOrDefault(vmName);
         using var refresh = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCancellation.Token);
-        refresh.CancelAfter(TimeSpan.FromSeconds(5));
+        refresh.CancelAfter(TimeSpan.FromSeconds(15));
         try
         {
             var info = await _hyperVService.GetVmAsync(vmName, refresh.Token).WaitAsync(refresh.Token);
-            if (info is null || refresh.IsCancellationRequested) return;
+            if (info is null || refresh.IsCancellationRequested ||
+                generation != _networkGeneration.GetValueOrDefault(vmName)) return;
             UpdateSingleVmRuntimeState(info);
             if (string.Equals(SelectedVm?.Name, vmName, StringComparison.OrdinalIgnoreCase))
             {
@@ -10207,6 +9950,10 @@ public partial class MainViewModel : ViewModelBase
                 SelectedVmCurrentSwitch = NormalizeSwitchDisplayName(info.CurrentSwitchName);
             }
             NotifyTrayStateChanged();
+        }
+        catch (OperationCanceledException) when (refresh.IsCancellationRequested)
+        {
+            Log.Debug("Post-start status for {VmName} deferred to next refresh", vmName);
         }
         catch (Exception ex) { Log.Debug(ex, "Post-start status unavailable for {VmName}", vmName); }
     }

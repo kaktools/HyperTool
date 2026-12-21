@@ -6,6 +6,9 @@ namespace HyperTool.Services;
 // unfinished reads, so a late reply cannot undo the new adapter selection.
 public sealed class GuestNetworkReads
 {
+    public static readonly TimeSpan HostTimeout = TimeSpan.FromSeconds(39);
+    public static readonly TimeSpan ClientTimeout = HostTimeout + TimeSpan.FromSeconds(6);
+
     private readonly object _sync = new();
     private Task<GuestVmNetworkOverviewResult>? _current;
     private long _generation;

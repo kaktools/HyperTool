@@ -32,7 +32,7 @@ namespace HyperTool.WinUI;
 
 public sealed partial class App : Application
 {
-    private const string CurrentHostWhatsNewNoticeVersion = "v3.0.4";
+    private const string CurrentHostWhatsNewNoticeVersion = "v3.0.5";
     private const int HostUsbAutoRefreshFastSeconds = 2;
     private const int HostUsbAutoRefreshSlowSeconds = 3;
     private static readonly TimeSpan HostHyperVMonitorHeartbeatInterval = TimeSpan.FromMinutes(1);
@@ -389,12 +389,15 @@ public sealed partial class App : Application
                 _mainWindow.Activate();
             }
 
-            await TryShowHostVersionInfoOnFirstStartAsync(
-                configResult.Config,
-                configService,
-                configResult.ConfigPath);
-
             _ = RefreshHostUsbDevicesSafeAsync();
+            if (!startHiddenInTray) await _mainWindow.PlayStartupAnimationAsync();
+            if (_isExitRequested) return;
+            try
+            {
+                await TryShowHostVersionInfoOnFirstStartAsync(
+                    configResult.Config, configService, configResult.ConfigPath);
+            }
+            finally { _mainWindow?.AllowStartupDialogs(); }
 
             Log.Information("Config loaded from {ConfigPath}", configResult.ConfigPath);
             Log.Information("HyperTool started (WinUI 3).");
@@ -472,10 +475,10 @@ public sealed partial class App : Application
                 $"Neue Version erkannt: {currentVersion}",
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
-                "Neu in HyperTool 3.0.4",
-                "• VMConnect verwendet wieder den empfohlenen Computernamen. Eigene Servernamen bleiben erhalten.",
-                "• Nach dem VM-Start öffnet sich die Konsole ohne vorherige Abfrage aller VMs.",
-                "• Beim Herunterfahren schließt HyperTool die aktiven USB-Tunnel."
+                "Neu in HyperTool 3.0.5",
+                "• VMs und virtuelle Switches werden beim Start parallel geladen.",
+                "• Netzwerkanfragen aus dem Gast rufen Adapter und Switches gemeinsam ab.",
+                "• Vom 1. Dezember bis 13. Januar erscheint das Weihnachtsdesign in Hell und Dunkel."
             });
 
             var dialog = new ContentDialog
@@ -2268,7 +2271,7 @@ public sealed partial class App : Application
         try
         {
             var exitAnimationStopwatch = Stopwatch.StartNew();
-            const int inlineExitAnimationDurationMs = 520;
+            const int inlineExitAnimationDurationMs = SplashTiming.ExitMilliseconds;
 
             try
             {

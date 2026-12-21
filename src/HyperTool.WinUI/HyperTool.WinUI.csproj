@@ -37,6 +37,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="Assets\Winter*.svg" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\*.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

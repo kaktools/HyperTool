@@ -67,6 +67,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
         BuildLayout();
         ConfigureWindowChrome();
         ApplyTheme(isDark: true);
+        WinterTheme.Observe(_windowRoot, () => ApplyTheme(_panelRoot.RequestedTheme == ElementTheme.Dark));
 
         Activated += (_, args) =>
         {
@@ -91,6 +92,18 @@ internal sealed class GuestTrayControlCenterWindow : Window
         var actionButtonBackground = isDark ? Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D) : Color.FromArgb(0xFF, 0xF2, 0xF6, 0xFA);
         var actionButtonForeground = isDark ? Color.FromArgb(0xFF, 0xE9, 0xF2, 0xFF) : Color.FromArgb(0xFF, 0x1A, 0x2E, 0x4C);
         var actionButtonBorder = isDark ? Color.FromArgb(0xFF, 0x5D, 0x85, 0xBC) : Color.FromArgb(0xFF, 0x9A, 0xB9, 0xE3);
+
+        if (WinterTheme.Active)
+        {
+            panelBackground = WinterTheme.ColorFor("PageBackgroundBrush", isDark);
+            panelBorder = actionButtonBorder = WinterTheme.ColorFor("PanelBorderBrush", isDark);
+            cardBackground = WinterTheme.ColorFor("PanelBackgroundBrush", isDark);
+            headerGradientStart = WinterTheme.ColorFor("AccentSoftBrush", isDark);
+            headerGradientEnd = WinterTheme.ColorFor("SurfaceTopBrush", isDark);
+            textPrimary = actionButtonForeground = WinterTheme.ColorFor("TextPrimaryBrush", isDark);
+            textSecondary = WinterTheme.ColorFor("TextMutedBrush", isDark);
+            actionButtonBackground = WinterTheme.ColorFor("SurfaceSoftBrush", isDark);
+        }
 
         _windowRoot.Background = new SolidColorBrush(panelBackground);
         _panelRoot.Background = new SolidColorBrush(panelBackground);
@@ -457,6 +470,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
         Grid.SetColumn(_closeButton, 2);
         headerGrid.Children.Add(_closeButton);
 
+        WinterTheme.Header(headerGrid, "Sleigh", 82, 166, 1);
         _headerBorder.Child = headerGrid;
         stack.Children.Add(_headerBorder);
 
@@ -605,6 +619,7 @@ internal sealed class GuestTrayControlCenterWindow : Window
             VerticalScrollMode = ScrollMode.Auto
         };
         _windowRoot.Children.Add(_panelRoot);
+        WinterTheme.Lights(_windowRoot, 16);
         Content = _windowRoot;
     }
 

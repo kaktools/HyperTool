@@ -13,13 +13,24 @@ namespace HyperTool.Services;
 
 public sealed class HyperVPowerShellService : IHyperVService
 {
-    public async Task<IReadOnlyList<HyperVVmInfo>> GetVmsAsync(CancellationToken cancellationToken)
-    {
-        const string script = """
+    // Batch the Hyper-V child queries once per inventory, rather than twice per VM.
+    internal const string VmInventoryScript = """
+            $machines = @(Get-VM)
+            if (!$machines.Count) { return }
+            $adapters = @{}
+            $drives = @{}
+            Get-VMNetworkAdapter -VM $machines -ErrorAction SilentlyContinue | ForEach-Object {
+                $name = [string]$_.VMName
+                if (!$adapters.ContainsKey($name)) { $adapters[$name] = $_ }
+            }
+            Get-VMDvdDrive -VM $machines -ErrorAction SilentlyContinue | ForEach-Object {
+                $name = [string]$_.VMName
+                if (!$drives.ContainsKey($name)) { $drives[$name] = $_ }
+            }
             @(
-                Get-VM | ForEach-Object {
-                    $adapter = Get-VMNetworkAdapter -VMName $_.Name -ErrorAction SilentlyContinue | Select-Object -First 1
-                    $dvd = Get-VMDvdDrive -VMName $_.Name -ErrorAction SilentlyContinue | Select-Object -First 1
+                $machines | ForEach-Object {
+                    $adapter = $adapters[$_.Name]
+                    $dvd = $drives[$_.Name]
                     $dvdPath = if ($null -ne $dvd -and -not [string]::IsNullOrWhiteSpace($dvd.Path)) { $dvd.Path } else { '' }
 
                     [pscustomobject]@{
@@ -35,6 +46,8 @@ public sealed class HyperVPowerShellService : IHyperVService
             ) | ConvertTo-Json -Depth 4 -Compress
             """;
 
+    public async Task<IReadOnlyList<HyperVVmInfo>> GetVmsAsync(CancellationToken cancellationToken)
+    {
         const string fallbackScript = """
             @(
                 Get-VM -ErrorAction SilentlyContinue | ForEach-Object {
@@ -51,7 +64,7 @@ public sealed class HyperVPowerShellService : IHyperVService
             ) | ConvertTo-Json -Depth 4 -Compress
             """;
 
-        var rows = await InvokeJsonArrayAsync(script, cancellationToken);
+        var rows = await InvokeJsonArrayAsync(VmInventoryScript, cancellationToken);
         if (rows.Count == 0)
         {
             rows = await InvokeJsonArrayAsync(fallbackScript, cancellationToken);
@@ -110,6 +123,46 @@ public sealed class HyperVPowerShellService : IHyperVService
             HasMountedIso = GetBoolean(row, "HasMountedIso"),
             MountedIsoPath = GetString(row, "MountedIsoPath")
         };
+    }
+
+    // Fetch the adapter and switch inventory in one module import. Never resolve a
+    // guest read by display name, especially while the host inventory is warming up.
+    internal static string GuestNetworkScript(Guid vmId, bool includeSwitches) => $$"""
+        $vm = Get-VM -Id ([guid]'{{vmId:D}}') -ErrorAction Stop
+        $adapters = @(Get-VMNetworkAdapter -VM $vm -ErrorAction Stop | ForEach-Object {
+            [pscustomobject]@{
+                Name = [string]$_.Name
+                SwitchName = [string]$_.SwitchName
+                MacAddress = [string]$_.MacAddress
+                IpAddresses = @($_.IPAddresses | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            }
+        })
+        $switches = @()
+        if ({{(includeSwitches ? "$true" : "$false")}}) {
+            $switches = @(Get-VMSwitch -ErrorAction Stop | ForEach-Object {
+                [pscustomobject]@{
+                    Name = [string]$_.Name
+                    SwitchType = [string]$_.SwitchType
+                    NetAdapterInterfaceDescription = [string]$_.NetAdapterInterfaceDescription
+                }
+            })
+        }
+        [pscustomobject]@{
+            VmName = [string]$vm.Name
+            VmId = [string]$vm.Id
+            Adapters = $adapters
+            Switches = $switches
+        } | ConvertTo-Json -Depth 6 -Compress
+        """;
+
+    public async Task<GuestVmNetworkOverviewResult> ReadGuestNetworkAsync(Guid vmId, bool includeSwitches, CancellationToken cancellationToken)
+    {
+        if (vmId == Guid.Empty) throw new ArgumentException("VM-ID fehlt.", nameof(vmId));
+        var json = await InvokePowerShellAsync(GuestNetworkScript(vmId, includeSwitches), cancellationToken);
+        var result = JsonSerializer.Deserialize<GuestVmNetworkOverviewResult>(json);
+        if (result is null || !Guid.TryParse(result.VmId, out var actual) || actual != vmId)
+            throw new InvalidDataException("Die Netzwerkdaten gehören nicht zur anfragenden VM.");
+        return result;
     }
 
     public async Task<HyperVVmInfo?> GetVmByIdAsync(string vmId, CancellationToken cancellationToken)

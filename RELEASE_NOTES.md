@@ -1,5 +1,27 @@
 # HyperTool Release Notes
 
+## v3.0.5 · 21. Dezember 2026
+
+**HyperTool Host und Guest für Windows x64** laden die Netzwerkübersicht unabhängig vom USB-Autoconnect. Für die vollständigen Änderungen aktualisiere zuerst den Host und anschließend die Gäste.
+
+### Netzwerk und VM-Start
+
+- Der Host lädt die VM-Liste und die virtuellen Switches parallel. Beim Einlesen mehrerer VMs fragt er Adapter und DVD-Laufwerke gesammelt ab.
+- Die Netzwerkübersicht im Gast verwendet eine eigene Hyper-V-Socket-Verbindung. Der Host ermittelt die VM über die ID der Socket-Verbindung und liest Adapter und Switches in einem PowerShell-Aufruf aus. Aktuelle Switch-Daten werden kurz zwischengespeichert.
+- Tray und Netzwerkseite teilen laufende Abfragen. Bei einer Zeitüberschreitung bleiben die zuletzt geladenen Daten sichtbar. Eine erneute Aktualisierung ist möglich. Switch-Wechsel werden bei Verbindungsfehlern nicht automatisch wiederholt.
+
+### Bedienung und Weihnachtsdesign
+
+- Im Gast stehen „Automatisch verbinden“ und „Beim Beenden trennen“ bei ausreichender Breite neben den USB-Schaltflächen. In schmalen Fenstern wechseln beide Optionen zusammen in die nächste Zeile.
+- Während der Startanzeige laufen die ersten Aktualisierungen im Hintergrund. Die Wartezeit beträgt 2,3 bis 4,2 Sekunden, beim normalen Beenden mindestens 1,65 Sekunden. Während der Anzeige sind Suche und Titelleiste ausgeblendet.
+- Vom **1. Dezember bis einschließlich 13. Januar** erscheint das Weihnachtsdesign in Host, Gast, Tray, Hilfe und den Start- und Abschlussanzeigen. Der Wechsel erfolgt nach lokaler Zeit auch bei laufender App. Die Kartenfarben folgen beim Umschalten zwischen Hell und Dunkel dem gewählten Design.
+
+### Installation und Prüfung
+
+Sichere deine Einstellungen und beende beide Apps über das Tray. Die x64-Installer sind unsigniert. Vergleiche die SHA-256-Prüfsummen mit `SHA256SUMS.txt`.
+
+123 automatisierte Tests bestanden. Die Oberflächen wurden in isolierten WinUI-Fenstern geprüft. Ein Praxistest mit einem echten Hyper-V-Switch-Wechsel und physischen USB-Geräten steht noch aus.
+
 ## v3.0.4 · 18. Dezember 2026
 
 **HyperTool Host und Guest für Windows x64** ersetzen die zurückgezogene Version 3.0.3. Das Update ist auch direkt von 3.0.1 möglich.

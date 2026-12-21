@@ -134,6 +134,14 @@ public sealed class TrayService : ITrayService
         _contextMenu.Opening += (_, _) =>
         {
             _isContextMenuOpen = true;
+            var palette = ResolveMenuPalette(IsDarkThemePreferred());
+            if (_menuPalette != palette)
+            {
+                _menuPalette = palette;
+                _contextMenu.Renderer = _menuRenderer = new TrayMenuRenderer(palette);
+                _contextMenu.BackColor = palette.MenuBackground;
+                _contextMenu.ForeColor = palette.MenuForeground;
+            }
             UpdateTrayMenu();
         };
         _contextMenu.Closed += (_, _) =>
@@ -237,7 +245,7 @@ public sealed class TrayService : ITrayService
         _contextMenu.Items.Clear();
 
         var visibilityText = IsWindowVisible() ? "Ausblenden" : "Anzeigen";
-        _contextMenu.Items.Add(CreateMenuItem(visibilityText, "⌂", (_, _) => ExecuteMenuAction(() =>
+        _contextMenu.Items.Add(CreateMenuItem(visibilityText, WorkspaceSeason.IsChristmas(DateTime.Now) ? "❄" : "⌂", (_, _) => ExecuteMenuAction(() =>
         {
             if (IsWindowVisible())
             {
@@ -1315,6 +1323,12 @@ public sealed class TrayService : ITrayService
 
     private static TrayMenuPalette ResolveMenuPalette(bool isDark)
     {
+        if (WorkspaceSeason.IsChristmas(DateTime.Now))
+            return isDark
+                ? new TrayMenuPalette(Color.FromArgb(18,45,53), Color.Honeydew, Color.FromArgb(27,80,71),
+                    Color.FromArgb(31,96,79), Color.FromArgb(118,230,188), Color.FromArgb(53,86,91))
+                : new TrayMenuPalette(Color.FromArgb(252,254,252), Color.FromArgb(18,53,49), Color.FromArgb(213,241,230),
+                    Color.FromArgb(197,232,218), Color.FromArgb(0,104,69), Color.FromArgb(192,217,211));
         return isDark ? TrayMenuPalette.CreateDark() : TrayMenuPalette.CreateLight();
     }
 

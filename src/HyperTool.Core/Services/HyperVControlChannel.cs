@@ -24,6 +24,7 @@ public sealed class HyperVControlChannel : IAsyncDisposable, IDisposable
         PropertyNameCaseInsensitive = true
     };
 
+    private readonly Guid _identityServiceId;
     private readonly PersistentHyperVConnection _hostIdentityConnection;
     private readonly PersistentHyperVConnection _sharedCatalogConnection;
     private readonly SemaphoreSlim _hostIdentityCoalesceGate = new(1, 1);
@@ -35,8 +36,9 @@ public sealed class HyperVControlChannel : IAsyncDisposable, IDisposable
 
     public HyperVControlChannel(Guid? hostIdentityServiceId = null, Guid? sharedCatalogServiceId = null)
     {
+        _identityServiceId = hostIdentityServiceId ?? HyperVSocketUsbTunnelDefaults.HostIdentityServiceId;
         _hostIdentityConnection = new PersistentHyperVConnection(
-            hostIdentityServiceId ?? HyperVSocketUsbTunnelDefaults.HostIdentityServiceId,
+            _identityServiceId,
             "control-hostidentity",
             HostIdentityConnectionOptions);
         _sharedCatalogConnection = new PersistentHyperVConnection(
@@ -353,7 +355,13 @@ public sealed class HyperVControlChannel : IAsyncDisposable, IDisposable
             payload = requestPayload
         }, JsonOptions);
 
-        var responsePayload = await _hostIdentityConnection.SendAndReceiveLineAsync(wirePayload, cancellationToken, allowReplay: command == GuestVmNetworkOverviewCommand);
+        // Avoid queuing a slow network read behind USB auto-connect (and vice versa).
+        // Release the extra listener slot immediately. Never replay a mutation.
+        using var overview = command == GuestVmNetworkOverviewCommand
+            ? new PersistentHyperVConnection(_identityServiceId, "control-network-read", HostIdentityConnectionOptions)
+            : null;
+        var responsePayload = await (overview ?? _hostIdentityConnection).SendAndReceiveLineAsync(
+            wirePayload, cancellationToken, allowReplay: overview is not null);
         if (string.IsNullOrWhiteSpace(responsePayload))
         {
             return noResponseFactory();

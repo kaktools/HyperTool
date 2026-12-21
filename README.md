@@ -2,20 +2,21 @@
 
 Mit HyperTool verwaltest du virtuelle Maschinen auf dem Windows-Host und nutzt USB-Geräte und freigegebene Ordner im Gast. Host und WinUI-Gast tauschen Status und Steuerbefehle über Hyper-V-Sockets aus. Häufige Aktionen erreichst du direkt über das Tray.
 
-**[HyperTool 3.0.4 herunterladen](https://github.com/kaktools/HyperTool/releases/tag/v3.0.4)** · [Änderungen](RELEASE_NOTES.md) · [Architektur und Tests](docs/V3-Analyse.md)
+**[HyperTool 3.0.5 herunterladen](https://github.com/kaktools/HyperTool/releases/tag/v3.0.5)** · [Änderungen](RELEASE_NOTES.md) · [Architektur und Tests](docs/V3-Analyse.md)
 
 | Installation | Download für Windows |
 |---|---|
-| Auf dem Hyper-V-Host | [HyperTool Host · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.4/HyperTool-Setup-3.0.4.exe) |
-| In einer 64-Bit-VM | [HyperTool Guest · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.4/HyperTool-Guest-Setup-3.0.4.exe) |
+| Auf dem Hyper-V-Host | [HyperTool Host · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.5/HyperTool-Setup-3.0.5.exe) |
+| In einer 64-Bit-VM | [HyperTool Guest · x64](https://github.com/kaktools/HyperTool/releases/download/v3.0.5/HyperTool-Guest-Setup-3.0.5.exe) |
 
-Die Installer sind unsigniert. Mit `Get-FileHash -Algorithm SHA256 <Dateipfad>` kannst du den Download mit den [SHA-256-Prüfsummen](https://github.com/kaktools/HyperTool/releases/download/v3.0.4/SHA256SUMS.txt) vergleichen.
+Die Installer sind unsigniert. Mit `Get-FileHash -Algorithm SHA256 <Dateipfad>` kannst du den Download mit den [SHA-256-Prüfsummen](https://github.com/kaktools/HyperTool/releases/download/v3.0.5/SHA256SUMS.txt) vergleichen.
 
-## Neu in 3.0.4
+## Neu in 3.0.5
 
-- **VMConnect** · Beim Update ersetzt HyperTool `localhost` durch den Computernamen mit vorhandenem DNS-Suffix. Eigene Servernamen bleiben erhalten. Unter **Einstellungen → VMConnect Host** kannst du den empfohlenen Namen übernehmen. [Konsole und Sitzungsmodus](docs/Netzwerk-3.0.2.md)
-- **VM-Start** · Bei aktivierter Automatik öffnet HyperTool die Konsole nach der Startbestätigung direkt. Eine langsame Statusabfrage blockiert den Konsolenbefehl anschließend nicht mehr.
-- **USB beim Herunterfahren** · Bei bestätigtem Sitzungsende schließen Host und Gast ihre USB-Tunnel. Der Gast startet für die Trennung keine weiteren `usbip.exe`-Prozesse. [Ablauf und Testanleitung](docs/Shutdown-3.0.4.md)
+- **Netzwerk und Switches** · Der Host lädt VMs und Switches parallel. Die Netzwerkübersicht im Gast verwendet eine eigene Hyper-V-Socket-Verbindung, damit der USB-Autoconnect sie nicht blockiert.
+- **USB im Gast** · „Automatisch verbinden“ und „Beim Beenden trennen“ stehen bei ausreichender Fensterbreite neben den Schaltflächen.
+- **Start und Beenden** · Während der Startanzeige lädt HyperTool bereits Daten. Die Anzeige wartet höchstens 4,2 Sekunden auf die erste Aktualisierung. Suchfeld und Titelleiste bleiben währenddessen ausgeblendet.
+- **Weihnachtsdesign** · Vom **1. Dezember bis einschließlich 13. Januar** erscheinen Lichterketten und Winterlandschaften in Host und Gast. Das Design folgt deiner Wahl zwischen Hell und Dunkel und wechselt ab dem 14. Januar automatisch zurück.
 
 | Host · VM-Verwaltung | Gast · USB-Geräte |
 |---|---|
@@ -36,7 +37,7 @@ Beispieldaten aus V3. Weitere Ansichten zeigen den [Host im hellen Design](docs/
 ## Die wichtigsten Abläufe
 
 - **Virtuelle Maschinen** lassen sich starten, anhalten, neu starten, klonen, importieren und exportieren. Im Host findest du Konsole, Prüfpunkte, Netzwerkadapter und virtuelle Switches. Vor dem harten Ausschalten fragt HyperTool nach.
-- **USB-Geräte** gibst du am Host frei. Im Gast wählst du das Gerät und klickst auf **Verbinden**. Für eine dauerhafte Zuordnung aktivierst du **Auto-Connect**. Hauptfenster und Tray verwenden dieselben Profile.
+- **USB-Geräte** gibst du am Host frei. Im Gast wählst du das Gerät und klickst auf **Verbinden**. Für eine dauerhafte Zuordnung aktivierst du **Automatisch verbinden**. Hauptfenster und Tray verwenden dieselben Profile.
 - **Gemeinsame Ordner** legst du am Host an. Beginne mit Lesezugriff. Lade im WinUI-Gast den Katalog und wähle den Laufwerksbuchstaben. WinFsp stellt die Ordner im Explorer bereit.
 - **Tray und Schnellsuche** bieten Zugriff auf häufige Aufgaben. Mit **Strg+K** suchst du in den WinUI-Apps nach Geräten, Maschinen und Funktionen. Beide Apps unterstützen helle und dunkle Darstellung.
 - **Netzwerk und Ressourcen** zeigen den Zustand der VM. Der Gast kann über den Host einen virtuellen Switch wechseln, sofern die Funktion aktiviert ist.
@@ -45,7 +46,7 @@ Beispieldaten aus V3. Weitere Ansichten zeigen den [Host im hellen Design](docs/
 
 Der Gast erkennt bereits freigegebene Geräte und ordnet Hardwareprofile auch nach dem Umstecken zu. Besteht ein altes Profil ausschließlich aus einer Bus-ID, aktiviere Auto-Connect einmal neu am gewünschten Gerät. Mehrdeutige Zuordnungen erfordern eine manuelle Auswahl. Bei baugleichen Geräten kann die Modellkennung allein die einzelnen Exemplare nicht unterscheiden.
 
-[USB-Diagnose und Testabläufe](docs/USB-3.0.1.md)
+[USB-Diagnose und Testabläufe](docs/USB-3.0.1.md) · [VMConnect und Sitzungsmodus](docs/Netzwerk-3.0.2.md) · [USB beim Herunterfahren](docs/Shutdown-3.0.4.md)
 
 ## Entwicklung
 

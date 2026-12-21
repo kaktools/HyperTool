@@ -96,6 +96,7 @@ internal sealed class TrayControlCenterWindow : Window
         BuildLayout();
         ConfigureWindowChrome();
         ApplyTheme(isDark: true);
+        WinterTheme.Observe(_windowRoot, () => ApplyTheme(_panelRoot.RequestedTheme == ElementTheme.Dark));
 
         Activated += (_, args) =>
         {
@@ -175,6 +176,23 @@ internal sealed class TrayControlCenterWindow : Window
         _chipSelectedForeground = isDark
             ? Color.FromArgb(0xFF, 0x11, 0x24, 0x38)
             : Color.FromArgb(0xFF, 0xF3, 0xF8, 0xFF);
+
+        if (WinterTheme.Active)
+        {
+            panelBackground = WinterTheme.ColorFor("PageBackgroundBrush", isDark);
+            panelBorder = actionButtonBorder = WinterTheme.ColorFor("PanelBorderBrush", isDark);
+            cardBackground = WinterTheme.ColorFor("PanelBackgroundBrush", isDark);
+            headerGradientStart = WinterTheme.ColorFor("AccentSoftBrush", isDark);
+            headerGradientEnd = WinterTheme.ColorFor("SurfaceTopBrush", isDark);
+            textPrimary = actionButtonForeground = WinterTheme.ColorFor("TextPrimaryBrush", isDark);
+            textSecondary = WinterTheme.ColorFor("TextMutedBrush", isDark);
+            actionButtonBackground = WinterTheme.ColorFor("SurfaceSoftBrush", isDark);
+            smallButtonBackground = _chipBackground = actionButtonBackground;
+            smallButtonForeground = _chipForeground = textPrimary;
+            smallButtonBorder = _chipBorder = panelBorder;
+            _chipSelectedBackground = _chipSelectedBorder = WinterTheme.ColorFor("AccentBrush", isDark);
+            _chipSelectedForeground = WinterTheme.ColorFor("AccentTextBrush", isDark);
+        }
 
         _windowRoot.Background = new SolidColorBrush(panelBackground);
         _panelRoot.Background = new SolidColorBrush(panelBackground);
@@ -563,6 +581,7 @@ internal sealed class TrayControlCenterWindow : Window
         Grid.SetColumn(_closeButton, 2);
         _headerGrid.Children.Add(_closeButton);
 
+        WinterTheme.Header(_headerGrid, "Sleigh", 82, 166, 1);
         _headerBorder.Child = _headerGrid;
         stack.Children.Add(_headerBorder);
 
@@ -809,6 +828,7 @@ internal sealed class TrayControlCenterWindow : Window
             VerticalScrollMode = ScrollMode.Auto
         };
         _windowRoot.Children.Add(_panelRoot);
+        WinterTheme.Lights(_windowRoot, 16);
         _windowRoot.KeyDown += OnRootKeyDown;
 
         Content = _windowRoot;

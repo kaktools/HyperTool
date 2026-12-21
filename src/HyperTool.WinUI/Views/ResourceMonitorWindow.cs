@@ -156,7 +156,10 @@ public sealed class ResourceMonitorWindow : Window
             TextWrapping = TextWrapping.Wrap
         });
         headStack.Children.Add(_summaryText);
-        headCard.Child = headStack;
+        var top = new Grid();
+        top.Children.Add(headStack);
+        WinterTheme.Header(top, "Friends", 65, 660);
+        headCard.Child = top;
         root.Children.Add(headCard);
 
         var hostCard = CreateCard();
@@ -179,6 +182,7 @@ public sealed class ResourceMonitorWindow : Window
         root.Children.Add(vmCard);
 
         host.Children.Add(root);
+        WinterTheme.Lights(host, 21);
         return host;
     }
 

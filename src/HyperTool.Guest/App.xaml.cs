@@ -26,7 +26,7 @@ namespace HyperTool.Guest;
 
 public sealed partial class App : Application
 {
-    private const string CurrentGuestWhatsNewNoticeVersion = "v3.0.4";
+    private const string CurrentGuestWhatsNewNoticeVersion = "v3.0.5";
     private const int GuestUsbAutoRefreshFastSeconds = 20;
     private const int GuestUsbAutoRefreshSlowSeconds = 30;
     private const int GuestUsbAutoRefreshNoAutoConnectSeconds = 10;
@@ -1583,9 +1583,7 @@ public sealed partial class App : Application
             UpdateUsbTransportBridge();
             ReconcileBackgroundOperationsForConfig();
 
-            SafeFireAndForget.Run(
-                EnsureStartupUsbListInitializedAsync(),
-                operation: "startup-usb-catalog-early-kickoff");
+            var initialCatalog = EnsureStartupUsbListInitializedAsync();
 
             StartHyperVSocketMonitorLoop();
 
@@ -1626,6 +1624,10 @@ public sealed partial class App : Application
 
             var startHiddenInTray = _config.Ui.StartMinimized && _isTrayFunctional && !_pendingSingleInstanceShow;
 
+            var allowDialogs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var startupData = RunDeferredStartupTasksAsync(initialCatalog, allowDialogs.Task);
+            SafeFireAndForget.Run(startupData, operation: "guest-startup");
+
             if (!skipStartScreen && !startHiddenInTray)
             {
                 try
@@ -1651,7 +1653,7 @@ public sealed partial class App : Application
                 {
                     try
                     {
-                        await _mainWindow.PlayStartupAnimationAsync();
+                        await _mainWindow.PlayStartupAnimationAsync(startupData);
                         _mainWindow.ApplyTheme(_config.Ui.Theme);
                     }
                     catch (Exception ex)
@@ -1668,9 +1670,9 @@ public sealed partial class App : Application
                 }
             }
 
-            await TryShowGuestVersionInfoOnFirstStartAsync();
-
-            _ = RunDeferredStartupTasksAsync();
+            if (_isExitRequested) return;
+            try { await TryShowGuestVersionInfoOnFirstStartAsync(); }
+            finally { allowDialogs.TrySetResult(); }
 
             if (_pendingSingleInstanceShow)
             {
@@ -1761,9 +1763,10 @@ public sealed partial class App : Application
                 $"Neue Version erkannt: {currentVersion}",
                 $"Vorherige Version: {previousVersionForDisplay}",
                 string.Empty,
-                "Neu in HyperTool 3.0.4",
-                "• Bei Abmeldung und Shutdown schließt HyperTool die eigenen USB-Verbindungen direkt.",
-                "• Dabei startet HyperTool keine weiteren usbip.exe-Prozesse. Beim normalen Beenden gilt deine Trennoption."
+                "Neu in HyperTool 3.0.5",
+                "• Die Netzwerkübersicht nutzt eine eigene Verbindung zum Host, unabhängig vom USB-Autoconnect.",
+                "• Die USB-Optionen stehen bei ausreichendem Platz direkt neben den Schaltflächen.",
+                "• Vom 1. Dezember bis 13. Januar erscheint das Weihnachtsdesign in Hell und Dunkel."
             });
 
             var dialog = new ContentDialog
@@ -1982,11 +1985,13 @@ public sealed partial class App : Application
         return Task.FromResult(_config);
     }
 
-    private async Task RunDeferredStartupTasksAsync()
+    private async Task RunDeferredStartupTasksAsync(Task initialCatalog, Task allowDialogs)
     {
         GuestLogger.Debug("startup.deferred.begin", "Starte verzögerte Hintergrundaufgaben.");
 
-        await EnsureStartupUsbListInitializedAsync();
+        var updateCheck = _mainWindow?.CheckForUpdatesOnStartupIfEnabledAsync(allowDialogs) ?? Task.CompletedTask;
+        await initialCatalog;
+        if (_isExitRequested) return;
 
         if (IsUsbFeatureEnabled()
             && HasConfiguredUsbAutoConnect()
@@ -2021,10 +2026,7 @@ public sealed partial class App : Application
 
         try
         {
-            if (_mainWindow is not null)
-            {
-                await _mainWindow.CheckForUpdatesOnStartupIfEnabledAsync();
-            }
+            await updateCheck;
         }
         catch (Exception ex)
         {
@@ -2193,7 +2195,7 @@ public sealed partial class App : Application
             });
 
             var exitAnimationStopwatch = Stopwatch.StartNew();
-            const int inlineExitAnimationDurationMs = 520;
+            const int inlineExitAnimationDurationMs = SplashTiming.ExitMilliseconds;
 
             _isExitRequested = true;
             DetachMainWindowClosingHandler(_mainWindow, "exit-close-main-window");
@@ -9358,74 +9360,43 @@ public sealed partial class App : Application
 
     private async Task<GuestVmNetworkOverviewResult> ReadGuestVmNetworkAsync()
     {
-        var client = new HyperVSocketHostIdentityGuestClient();
-        Exception? lastError = null;
-        var sourceVmId = ResolveSourceVmIdForHostCommands();
-
-        for (var attempt = 1; attempt <= 2; attempt++)
+        var clock = Stopwatch.StartNew();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(_usbConnectLifetime.Token, WindowsSessionEnd.EndingToken);
+        budget.CancelAfter(GuestNetworkReads.ClientTimeout);
+        try
         {
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                var result = await client.FetchGuestVmNetworkOverviewAsync(
-                    new GuestVmNetworkOverviewRequest
-                    {
-                        SourceVmId = sourceVmId,
-                        GuestComputerName = Environment.MachineName
-                    },
-                    cts.Token);
-
-                return result;
-            }
-            catch (OperationCanceledException ex)
-            {
-                lastError = ex;
-                if (attempt < 2)
+            // The transport already retries a broken read once. A second full query
+            // on timeout would just queue behind the first one on the host.
+            var result = await new HyperVSocketHostIdentityGuestClient().FetchGuestVmNetworkOverviewAsync(
+                new GuestVmNetworkOverviewRequest
                 {
-                    await Task.Delay(TimeSpan.FromMilliseconds(260 * attempt));
-                    continue;
-                }
-
-                GuestLogger.Warn("network.vm.overview.fetch_failed", "Netzwerkdaten vom Host wurden wegen Timeout abgebrochen.", new
+                    SourceVmId = ResolveSourceVmIdForHostCommands(),
+                    GuestComputerName = Environment.MachineName
+                }, budget.Token);
+            if (!result.Success)
+                GuestLogger.Warn("network.vm.overview.fetch_failed", result.Message, new { result.ErrorCode, elapsedMs = clock.ElapsedMilliseconds });
+            else
+                GuestLogger.Debug("network.vm.overview.ready", "Netzwerkdaten aktualisiert.", new
                 {
-                    guestComputerName = Environment.MachineName,
-                    exceptionType = ex.GetType().FullName,
-                    attempts = attempt
+                    elapsedMs = clock.ElapsedMilliseconds, adapters = result.Adapters.Count, switches = result.Switches.Count
                 });
-
-                return new GuestVmNetworkOverviewResult
-                {
-                    Success = false,
-                    ErrorCode = "timeout",
-                    Message = "Netzwerkdaten vom Host konnten nicht rechtzeitig geladen werden. Bitte erneut versuchen."
-                };
-            }
-            catch (Exception ex)
-            {
-                lastError = ex;
-                if (attempt < 2)
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(220 * attempt));
-                    continue;
-                }
-            }
+            return result;
         }
-
-        GuestLogger.Warn("network.vm.overview.fetch_failed", lastError?.Message ?? "Unbekannter Fehler", new
+        catch (OperationCanceledException) when (_isExitRequested || WindowsSessionEnd.IsPending)
         {
-            guestComputerName = Environment.MachineName,
-            exceptionType = lastError?.GetType().FullName,
-            attempts = 2
-        });
-
-        return new GuestVmNetworkOverviewResult
+            return new() { ErrorCode = "cancelled", Message = "Anwendung wird beendet." };
+        }
+        catch (Exception ex)
         {
-            Success = false,
-            ErrorCode = "transport_failed",
-            Message = string.IsNullOrWhiteSpace(lastError?.Message)
-                ? "Host konnte nicht erreicht werden."
-                : lastError!.Message.Trim()
-        };
+            var timeout = ex is OperationCanceledException or TimeoutException;
+            var message = timeout ? "Keine rechtzeitige Antwort vom Host. Bitte erneut aktualisieren."
+                                  : "Host nicht erreichbar. Bitte die Hyper-V-Socket-Verbindung prüfen.";
+            GuestLogger.Warn("network.vm.overview.fetch_failed", message, new
+            {
+                elapsedMs = clock.ElapsedMilliseconds, exceptionType = ex.GetType().FullName, detail = ex.Message
+            });
+            return new() { ErrorCode = timeout ? "timeout" : "transport_failed", Message = message };
+        }
     }
 
     private async Task<GuestVmNetworkSwitchCommandResult> SwitchGuestVmNetworkAdapterAsync(string adapterName, string switchName)

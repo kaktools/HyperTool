@@ -149,7 +149,8 @@ internal sealed class GuestMainWindow : Window
     private readonly StackPanel _guestVmNetworkAdapterCardsPanel = new() { Spacing = 10 };
     private IReadOnlyList<HostVmNetworkAdapterInfo> _guestVmNetworkAdapters = [];
     private IReadOnlyList<HostVmSwitchInfo> _guestVmSwitches = [];
-    private readonly GuestVmNetworkOverviewResult? _initialGuestVmNetworkOverview;
+    private GuestVmNetworkOverviewResult? _initialGuestVmNetworkOverview;
+    private DateTimeOffset _lastNetworkReadUtc;
     private bool _isRefreshingGuestVmNetwork;
     private bool _isApplyingGuestVmNetworkSwitch;
     private readonly ComboBox _themeCombo = new();
@@ -177,8 +178,8 @@ internal sealed class GuestMainWindow : Window
     private readonly CheckBox _checkForUpdatesOnStartupCheckBox = new() { Content = "Beim Start auf Updates prüfen" };
     private readonly CheckBox _debugLoggingCheckBox = new() { Content = "Debug-Logging aktivieren" };
     private readonly CheckBox _useHyperVSocketCheckBox = new() { Content = "Hyper-V Socket verwenden (bevorzugt)" };
-    private readonly CheckBox _usbAutoConnectCheckBox = new() { Content = "Gerät automatisch verbinden" };
-    private readonly CheckBox _usbDisconnectOnExitCheckBox = new() { Content = "Beim Beenden der App trennen" };
+    private readonly CheckBox _usbAutoConnectCheckBox = new() { Content = "Automatisch verbinden" };
+    private readonly CheckBox _usbDisconnectOnExitCheckBox = new() { Content = "Beim Beenden trennen" };
     private readonly Border _usbHostAddressEditorCard = new()
     {
         BorderThickness = new Thickness(1),
@@ -331,11 +332,22 @@ internal sealed class GuestMainWindow : Window
 
         var initialTheme = GuestConfigService.NormalizeTheme(config.Ui.Theme);
         ApplyThemePalette(initialTheme == "dark");
+        _usbDisconnectOnExitCheckBox.IsChecked = _config.Usb?.DisconnectOnExit != false;
+        _usbAutoConnectCheckBox.Checked += async (_, _) => await SetSelectedUsbDeviceAutoConnectAsync(true);
+        _usbAutoConnectCheckBox.Unchecked += async (_, _) => await SetSelectedUsbDeviceAutoConnectAsync(false);
+        _usbDisconnectOnExitCheckBox.Checked += async (_, _) => await SetUsbDisconnectOnExitAsync(true);
+        _usbDisconnectOnExitCheckBox.Unchecked += async (_, _) => await SetUsbDisconnectOnExitAsync(false);
 
         _themeCombo.Items.Add("dark");
         _themeCombo.Items.Add("light");
 
         Content = BuildLayout();
+        WinterTheme.Observe((FrameworkElement)Content, () =>
+        {
+            var dark = CurrentTheme == "dark";
+            ApplyThemePalette(dark);
+            UpdateTitleBarAppearance(dark);
+        });
         DwmWindowHelper.ApplyContentCompensationForCurrentDpi(this, DefaultWindowWidth, DefaultWindowHeight);
         ApplyConfigToControls();
         ApplyTheme(config.Ui.Theme);
@@ -351,27 +363,7 @@ internal sealed class GuestMainWindow : Window
         DispatcherQueue.TryEnqueue(() =>
         {
             _ = ShowUsbResetMigrationInfoIfPendingAsync();
-            _ = WarmNetworkPageOnStartupAsync();
         });
-    }
-
-    private async Task WarmNetworkPageOnStartupAsync()
-    {
-        try
-        {
-            // Let initial layout settle first, then trigger lazy network page creation.
-            // BuildNetworkPage starts a background refresh against the host immediately.
-            await Task.Delay(250);
-
-            if (_networkPage is null)
-            {
-                _networkPage = BuildNetworkPage();
-            }
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"Network startup warm-up failed: {ex.Message}");
-        }
     }
 
     public string CurrentTheme => GuestConfigService.NormalizeTheme((_themeCombo.SelectedItem as string) ?? _config.Ui.Theme);
@@ -407,6 +399,8 @@ internal sealed class GuestMainWindow : Window
             _selectedMenuIndex = normalized;
             UpdateNavSelection();
             UpdatePageContent();
+            if (normalized == 2 && DateTimeOffset.UtcNow - _lastNetworkReadUtc > TimeSpan.FromSeconds(10))
+                _ = RefreshGuestVmNetworkOverviewAsync(preferCachedUiState: true);
         }
         finally
         {
@@ -434,14 +428,15 @@ internal sealed class GuestMainWindow : Window
 
         _overlay.Background = HyperTool.WinUI.Views.LifecycleVisuals.CreateRootBackgroundBrush();
 
-        _overlayText.Foreground = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.TextSecondary);
+        if (!WinterTheme.Active)
+            _overlayText.Foreground = new SolidColorBrush(HyperTool.WinUI.Views.LifecycleVisuals.TextSecondary);
 
         ApplyUsbHostSearchStatusColor();
-
+        ApplyUsbFeatureColors();
         UpdateTitleBarAppearance(isDark);
     }
 
-    public async Task PlayStartupAnimationAsync()
+    public async Task PlayStartupAnimationAsync(Task startupData)
     {
         try
         {
@@ -463,7 +458,7 @@ internal sealed class GuestMainWindow : Window
             _overlay.Opacity = 1;
 
             _overlayText.Text = "Guest wird gestartet …";
-            await Task.Delay(620);
+            await SplashTiming.WaitForStartupAsync(startupData);
 
             var fadeOut = new DoubleAnimation
             {
@@ -530,11 +525,13 @@ internal sealed class GuestMainWindow : Window
 
         _overlay.Opacity = 0;
         _overlay.Visibility = Visibility.Collapsed;
+        _splashChrome.Restore();
         _startupMainElements = null;
     }
 
     public void PrepareStartupSplash()
     {
+        _splashChrome.Hide(this);
         if (Content is not Grid rootGrid)
         {
             return;
@@ -557,6 +554,7 @@ internal sealed class GuestMainWindow : Window
 
     public void PrepareLifecycleGuard(string statusText)
     {
+        _splashChrome.Hide(this);
         if (Content is not Grid rootGrid)
         {
             return;
@@ -619,11 +617,13 @@ internal sealed class GuestMainWindow : Window
         await Task.Delay(250);
 
         _overlay.Visibility = Visibility.Collapsed;
+        _splashChrome.Restore();
         _startupMainElements = null;
     }
 
     public async Task PlayExitAnimationAsync()
     {
+        _splashChrome.Hide(this);
         _overlay.Visibility = Visibility.Visible;
         _overlay.Opacity = 0;
         _overlayText.Text = "Guest-Dienste werden sicher beendet …";
@@ -671,6 +671,7 @@ internal sealed class GuestMainWindow : Window
 
     public async Task PlayThemeReloadSplashAsync(string targetTheme)
     {
+        _splashChrome.Hide(this);
         _overlayText.Text = "Design wird aktualisiert …";
         _overlay.Visibility = Visibility.Visible;
         _overlay.Opacity = 1;
@@ -886,6 +887,8 @@ internal sealed class GuestMainWindow : Window
             });
     }
 
+    private readonly SplashChrome _splashChrome = new();
+
     private UIElement BuildLayout()
     {
         var root = new Grid
@@ -913,11 +916,12 @@ internal sealed class GuestMainWindow : Window
         bottomCard.Child = BuildBottomArea();
         Grid.SetRow(bottomCard, 4);
         root.Children.Add(bottomCard);
+        WinterTheme.Workspace(root, headerCard, bottomCard, _notificationExpandedGrid);
 
         _overlay.Visibility = Visibility.Collapsed;
         _overlay.Child = BuildOverlayContent();
         Grid.SetRow(_overlay, 0);
-        Grid.SetRowSpan(_overlay, 5);
+        Grid.SetRowSpan(_overlay, root.RowDefinitions.Count);
         root.Children.Add(_overlay);
 
         UpdateNavSelection();
@@ -959,6 +963,8 @@ internal sealed class GuestMainWindow : Window
         Grid.SetRow(titleStack, 0);
         Grid.SetColumn(titleStack, 0);
         headerGrid.Children.Add(titleStack);
+        WinterTheme.Header(headerGrid, "Sleigh", 110, 340);
+        _splashChrome.Attach(headerGrid);
 
         _usbHostFeatureStatusChip.Child = _usbHostFeatureStatusChipText;
         _sharedFolderHostFeatureStatusChip.Child = _sharedFolderHostFeatureStatusChipText;
@@ -1280,13 +1286,11 @@ internal sealed class GuestMainWindow : Window
         _usbRuntimeRestartButton = CreateIconButton(ToolRestartIcon, ToolRestartLabel, onClick: async (_, _) => await RestartGuestToolAsync());
         _usbRuntimeInstallButton.Visibility = Visibility.Collapsed;
         _usbRuntimeRestartButton.Visibility = Visibility.Collapsed;
-        var usbRuntimeActionsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        usbRuntimeActionsRow.Children.Add(_usbRuntimeInstallButton);
-        usbRuntimeActionsRow.Children.Add(_usbRuntimeRestartButton);
-        actionsStack.Children.Add(usbRuntimeActionsRow);
 
         var actionRow = new ActionPanel();
-        var options = new ActionPanel();
+        actionRow.Children.Add(_usbRuntimeInstallButton);
+        actionRow.Children.Add(_usbRuntimeRestartButton);
+        var options = new ActionPanel { VerticalAlignment = VerticalAlignment.Center };
         _usbRefreshButton = CreateIconButton("⟳", "Aktualisieren", onClick: async (_, _) => await RefreshUsbAsync());
         _usbConnectButton = CreateIconButton("🔗", "Verbinden", onClick: async (_, _) => await ConnectUsbAsync());
         _usbDisconnectButton = CreateIconButton("⏏", "Trennen", onClick: async (_, _) => await DisconnectUsbAsync());
@@ -1304,22 +1308,19 @@ internal sealed class GuestMainWindow : Window
         _usbAutoConnectCheckBox.Margin = new Thickness(0);
         _usbAutoConnectCheckBox.VerticalAlignment = VerticalAlignment.Center;
         _usbAutoConnectCheckBox.HorizontalAlignment = HorizontalAlignment.Left;
-        _usbAutoConnectCheckBox.Checked += async (_, _) => await SetSelectedUsbDeviceAutoConnectAsync(true);
-        _usbAutoConnectCheckBox.Unchecked += async (_, _) => await SetSelectedUsbDeviceAutoConnectAsync(false);
+        ToolTipService.SetToolTip(_usbAutoConnectCheckBox, "Ausgewähltes USB-Gerät automatisch verbinden.");
         options.Children.Add(_usbAutoConnectCheckBox);
 
         _usbDisconnectOnExitCheckBox.IsEnabled = IsUsbFeatureUsable();
-        ToolTipService.SetToolTip(_usbDisconnectOnExitCheckBox, "Bei Windows-Abmeldung, Neustart und Herunterfahren werden die USB-Geräte immer getrennt.");
+        ToolTipService.SetToolTip(_usbDisconnectOnExitCheckBox, "USB-Geräte beim Beenden der App trennen. Beim Windows-Shutdown schließt der Gast seine USB-Tunnel immer.");
         _usbDisconnectOnExitCheckBox.Margin = new Thickness(0);
         _usbDisconnectOnExitCheckBox.VerticalAlignment = VerticalAlignment.Center;
         _usbDisconnectOnExitCheckBox.HorizontalAlignment = HorizontalAlignment.Left;
-        _usbDisconnectOnExitCheckBox.IsChecked = _config.Usb?.DisconnectOnExit != false;
-        _usbDisconnectOnExitCheckBox.Checked += async (_, _) => await SetUsbDisconnectOnExitAsync(true);
-        _usbDisconnectOnExitCheckBox.Unchecked += async (_, _) => await SetUsbDisconnectOnExitAsync(false);
         options.Children.Add(_usbDisconnectOnExitCheckBox);
 
+        // Measure the two options as a group. At narrow widths they wrap together.
+        actionRow.Children.Add(options);
         actionsStack.Children.Add(actionRow);
-        actionsStack.Children.Add(options);
 
         if (!_isUsbClientAvailable)
         {
@@ -2813,13 +2814,12 @@ internal sealed class GuestMainWindow : Window
         Grid.SetRow(adapterCardHost, 1);
         root.Children.Add(adapterCardHost);
 
-        if (HasUsableGuestVmNetworkCache(_initialGuestVmNetworkOverview))
+        if (_initialGuestVmNetworkOverview?.Success == true || HasUsableGuestVmNetworkCache(_initialGuestVmNetworkOverview))
         {
             ApplyGuestVmNetworkOverviewToUi(_initialGuestVmNetworkOverview!);
-            _guestVmNetworkStatusText.Text = BuildGuestVmNetworkSummaryText(_initialGuestVmNetworkOverview!, includeCacheHint: true);
+            _guestVmNetworkStatusText.Text = BuildGuestVmNetworkSummaryText(_initialGuestVmNetworkOverview!, includeCacheHint: _lastNetworkReadUtc == default);
         }
 
-        _ = RefreshGuestVmNetworkOverviewAsync(preferCachedUiState: true);
         return root;
     }
 
@@ -2845,7 +2845,7 @@ internal sealed class GuestMainWindow : Window
             }
 
             var overview = await _fetchGuestVmNetworkOverviewAsync();
-            ApplyGuestVmNetworkOverviewToUi(overview);
+            UpdateGuestNetworkIfVisible(overview);
         }
         catch (Exception ex)
         {
@@ -2861,6 +2861,12 @@ internal sealed class GuestMainWindow : Window
 
     public void UpdateGuestNetworkIfVisible(GuestVmNetworkOverviewResult overview)
     {
+        if (overview.Success)
+        {
+            _initialGuestVmNetworkOverview = overview;
+            _lastNetworkReadUtc = DateTimeOffset.UtcNow;
+        }
+        else _lastNetworkReadUtc = default;
         if (_guestVmNetworkRefreshButton is not null) ApplyGuestVmNetworkOverviewToUi(overview);
     }
 
@@ -4324,14 +4330,14 @@ internal sealed class GuestMainWindow : Window
         }
     }
 
-    public async Task CheckForUpdatesOnStartupIfEnabledAsync()
+    public async Task CheckForUpdatesOnStartupIfEnabledAsync(Task allowDialogs)
     {
         if (_config.Ui.CheckForUpdatesOnStartup != true)
         {
             return;
         }
 
-        await CheckForUpdatesAsync(isStartupCheck: true);
+        await CheckForUpdatesAsync(allowDialogs);
     }
 
     private async Task ApplyThemeAndRestartImmediatelyAsync()
@@ -4958,7 +4964,7 @@ internal sealed class GuestMainWindow : Window
         return tcs.Task;
     }
 
-    private async Task CheckForUpdatesAsync(bool isStartupCheck = false)
+    private async Task CheckForUpdatesAsync(Task? allowStartupDialog = null)
     {
         AppendNotification("[Info] Update-Prüfung gestartet.");
 
@@ -5009,8 +5015,9 @@ internal sealed class GuestMainWindow : Window
                 AppendNotification($"[Info] {result.Message}");
             }
 
-            if (isStartupCheck && CanInstallUpdate())
+            if (allowStartupDialog is not null && CanInstallUpdate())
             {
+                await allowStartupDialog;
                 await ShowStartupUpdatePromptAsync();
             }
         }
@@ -5097,6 +5104,21 @@ internal sealed class GuestMainWindow : Window
         }
     }
 
+    private void ApplyUsbFeatureColors()
+    {
+        var usbEffectiveEnabled = IsUsbFeatureUsable();
+        var usbChipPalette = ResolveHostFeatureChipPalette(usbEffectiveEnabled);
+        _usbHostFeatureStatusChip.Background = usbChipPalette.chipBackground;
+        _usbHostFeatureStatusChip.BorderBrush = usbChipPalette.chipBorder;
+        _usbHostFeatureStatusChipText.Text = usbEffectiveEnabled ? "USB aktiv" : "USB inaktiv";
+        _usbHostFeatureStatusChipText.Foreground = usbChipPalette.textForeground;
+
+        _usbPageFeatureStatusChip.Background = usbChipPalette.chipBackground;
+        _usbPageFeatureStatusChip.BorderBrush = usbChipPalette.chipBorder;
+        _usbPageFeatureStatusChipText.Text = usbEffectiveEnabled ? "Aktiv" : "Inaktiv";
+        _usbPageFeatureStatusChipText.Foreground = usbChipPalette.textForeground;
+    }
+
     private void UpdateUsbRuntimeStatusUi()
     {
         var hostEnabled = IsUsbFeatureEnabledByHost();
@@ -5127,17 +5149,7 @@ internal sealed class GuestMainWindow : Window
 
         _usbDisabledOverlayText.Visibility = featureUsable ? Visibility.Collapsed : Visibility.Visible;
 
-        var usbEffectiveEnabled = IsUsbFeatureUsable();
-        var usbChipPalette = ResolveHostFeatureChipPalette(usbEffectiveEnabled);
-        _usbHostFeatureStatusChip.Background = usbChipPalette.chipBackground;
-        _usbHostFeatureStatusChip.BorderBrush = usbChipPalette.chipBorder;
-        _usbHostFeatureStatusChipText.Text = usbEffectiveEnabled ? "USB aktiv" : "USB inaktiv";
-        _usbHostFeatureStatusChipText.Foreground = usbChipPalette.textForeground;
-
-        _usbPageFeatureStatusChip.Background = usbChipPalette.chipBackground;
-        _usbPageFeatureStatusChip.BorderBrush = usbChipPalette.chipBorder;
-        _usbPageFeatureStatusChipText.Text = usbEffectiveEnabled ? "Aktiv" : "Inaktiv";
-        _usbPageFeatureStatusChipText.Foreground = usbChipPalette.textForeground;
+        ApplyUsbFeatureColors();
 
         _usbFeatureEnabledToggleSwitch.IsEnabled = hostEnabled && isAvailable;
 
@@ -5461,26 +5473,7 @@ internal sealed class GuestMainWindow : Window
 
     private static Border CreateCard(Thickness margin, double padding, double cornerRadius)
     {
-        var gradientBrush = new LinearGradientBrush
-        {
-            StartPoint = new Windows.Foundation.Point(0, 0),
-            EndPoint = new Windows.Foundation.Point(1, 1)
-        };
-
-        var topBrush = Application.Current.Resources["SurfaceTopBrush"] as SolidColorBrush;
-        var bottomBrush = Application.Current.Resources["SurfaceBottomBrush"] as SolidColorBrush;
-
-        gradientBrush.GradientStops.Add(new GradientStop
-        {
-            Color = topBrush?.Color ?? Color.FromArgb(0xFA, 0xFF, 0xFF, 0xFF),
-            Offset = 0.0
-        });
-        gradientBrush.GradientStops.Add(new GradientStop
-        {
-            Color = bottomBrush?.Color ?? Color.FromArgb(0xF0, 0xF2, 0xF8, 0xFF),
-            Offset = 1.0
-        });
-
+        var gradientBrush = WinterTheme.CardBackground();
         return new Border
         {
             Margin = margin,
@@ -5512,6 +5505,7 @@ internal sealed class GuestMainWindow : Window
         SetBrushColor(resources, "SurfaceBottomBrush", isDark ? Color.FromArgb(0xFF, 0x13, 0x1C, 0x2A) : Color.FromArgb(0xFF, 0xFB, 0xFC, 0xFE));
         SetBrushColor(resources, "SurfaceSoftBrush", isDark ? Color.FromArgb(0xFF, 0x1C, 0x2A, 0x3D) : Color.FromArgb(0xFF, 0xF2, 0xF6, 0xFA));
         SetBrushColor(resources, "ShadowSoftBrush", isDark ? Color.FromArgb(0x66, 0x06, 0x10, 0x1C) : Color.FromArgb(0x22, 0x14, 0x24, 0x3B));
+        WinterTheme.ApplyPalette(resources, isDark);
     }
 
     private static void SetBrushColor(ResourceDictionary resources, string key, Color color)
@@ -5566,6 +5560,7 @@ internal sealed class GuestMainWindow : Window
                 titleBar.ButtonInactiveBackgroundColor = Color.FromArgb(0xFF, 0xE6, 0xF2, 0xFF);
                 titleBar.ButtonInactiveForegroundColor = Color.FromArgb(0xFF, 0x4E, 0x66, 0x83);
             }
+            WinterTheme.TitleBar(titleBar, isDark);
         }
         catch
         {
